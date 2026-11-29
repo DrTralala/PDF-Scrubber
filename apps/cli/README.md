@@ -14,7 +14,7 @@ npx pdf-scrubber@latest
 For a reproducible stable release:
 
 ```bash
-npx pdf-scrubber@1.3.0
+npx pdf-scrubber@1.3.1
 ```
 
 For an optional global installation:

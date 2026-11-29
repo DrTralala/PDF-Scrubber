@@ -68,10 +68,14 @@ export function isAllowedSessionPermission(permission, requestingUrl, editorOrig
 }
 
 export function configureEditorSessionPermissions(session, editorContents, editorOrigin) {
-  // Electron reports isMainFrame=false for fileSystem checks, so bind them to the
-  // main editor WebContents and exact origin instead of trusting that flag.
+  // Electron 45 checks a picker handle's grant status without a frame. Allow
+  // that read check only while the live editor is still on its trusted origin.
   session.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => (
-    contents === editorContents
+    (contents === editorContents || (contents === null
+      && permission === 'fileSystem'
+      && details?.fileAccessType === 'readable'
+      && !editorContents.isDestroyed()
+      && isAllowedEditorURL(editorContents.getURL(), editorOrigin)))
       && isAllowedSessionPermission(permission, requestingOrigin, editorOrigin, details)
   ));
   session.setPermissionRequestHandler((contents, permission, callback, details) => {

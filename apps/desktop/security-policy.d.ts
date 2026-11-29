@@ -63,7 +63,7 @@ export function configureEditorSessionPermissions(
       }>,
     ) => void): void;
   }>,
-  editorContents: object,
+  editorContents: Readonly<{ getURL(): string; isDestroyed(): boolean }>,
   editorOrigin: string,
 ): void;
 export function installUnsavedCloseWarning(

@@ -133,7 +133,7 @@ test('allows only Local Font Access and user-picked PDF file handles at the trus
 test('installs per-window permission checks that limit filesystem access to a selected PDF', () => {
   let checkPermission: PermissionCheckHandler | undefined;
   let requestPermission: PermissionRequestHandler | undefined;
-  const contents = { getURL: () => `${editorOrigin}/` };
+  const contents = { getURL: vi.fn(() => `${editorOrigin}/`), isDestroyed: vi.fn(() => false) };
   const session = {
     setPermissionCheckHandler: vi.fn((handler: PermissionCheckHandler) => { checkPermission = handler; }),
     setPermissionRequestHandler: vi.fn((handler: PermissionRequestHandler) => { requestPermission = handler; }),
@@ -185,6 +185,24 @@ test('installs per-window permission checks that limit filesystem access to a se
     fileAccessType: 'writable',
   });
   expect(outcomes).toEqual([true, false, false, false]);
+
+  // Electron checks an existing picker handle's read status without a frame.
+  const selectedPdf = {
+    filePath: 'C:\\Users\\Example\\Downloads\\document.pdf',
+    isDirectory: false,
+    fileAccessType: 'readable',
+  } as const;
+  expect(checkPermission?.(null, 'fileSystem', editorOrigin, selectedPdf)).toBe(true);
+  expect(checkPermission?.({}, 'fileSystem', editorOrigin, selectedPdf)).toBe(false);
+  expect(checkPermission?.(null, 'fileSystem', 'https://example.com', selectedPdf)).toBe(false);
+  expect(checkPermission?.(null, 'local-fonts', editorOrigin, selectedPdf)).toBe(false);
+  expect(checkPermission?.(null, 'fileSystem', editorOrigin, { ...selectedPdf, fileAccessType: 'writable' })).toBe(false);
+  expect(checkPermission?.(null, 'fileSystem', editorOrigin, { ...selectedPdf, isDirectory: true })).toBe(false);
+  expect(checkPermission?.(null, 'fileSystem', editorOrigin, { ...selectedPdf, filePath: 'notes.txt' })).toBe(false);
+  contents.getURL.mockReturnValueOnce('about:blank');
+  expect(checkPermission?.(null, 'fileSystem', editorOrigin, selectedPdf)).toBe(false);
+  contents.isDestroyed.mockReturnValue(true);
+  expect(checkPermission?.(null, 'fileSystem', editorOrigin, selectedPdf)).toBe(false);
 });
 
 test('confirms dirty close through one parented native modal and leaves clean close unprompted', () => {
