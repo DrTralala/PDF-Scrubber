@@ -25,7 +25,7 @@ npx pdf-scrubber@latest
 For a reproducible run, pin the package version:
 
 ```bash
-npx pdf-scrubber@1.3.1
+npx pdf-scrubber@1.4.0
 ```
 
 The CLI prints a local URL and tries to open it in your browser. It uses port `5173` by default and selects an available fallback port if needed. If the browser does not open, visit the printed URL. Press **Ctrl-C** to stop the server.
@@ -40,10 +40,11 @@ Closing the window or tab warns you about unsaved edits, including replacement t
 
 - **Replace existing text:** compatible text is grouped into editable fields and lines. Mixed style runs and recognised text decorations are preserved where supported.
 - **Insert images:** add PNG or JPEG images, then move and resize them on the page. They start at intrinsic pixel dimensions and are not automatically shrunk to fit.
+- **Images in tagged PDFs:** On supported tagged pages, add a meaningful image with alternative text and choose its position in the reading order, or mark it as decorative to leave the reading order unchanged.
 - **Check before applying:** the editor previews replacements, checks fit and validates edits before saving.
 - **Keep processing local:** PDF and uploaded-font bytes are processed in the browser, not sent to the local static server.
 
-The editor replaces supported machine-readable text but does not add text, perform OCR on scanned pages, reflow paragraphs or provide per-change undo. Image files are limited to 15 MiB and 12 megapixels each; export also limits the combined distinct-image bytes to 15 MiB and pixels to 12 megapixels. Image insertion is unavailable for tagged or PDF/UA PDFs, or when the engine cannot verify their accessibility policy. **Reset** restores the original PDF and removes all text edits and inserted images. Text the editor marks read-only cannot be changed. The PDF engine accepts unfiltered streams and single `/FlateDecode` streams; it rejects other stream filters and multi-filter chains.
+The editor replaces supported machine-readable text but does not add text, perform OCR on scanned pages, reflow paragraphs or provide per-change undo. Image files are limited to 15 MiB and 12 megapixels each; export also limits the combined distinct-image bytes to 15 MiB and pixels to 12 megapixels. If a tagged page has no safe reading-order position, only decorative images are available. Image insertion stays disabled when the editor cannot inspect and preserve the accessibility structure. Export does not certify PDF/UA conformance. **Reset** restores the original PDF and removes all text edits and inserted images. Text the editor marks read-only cannot be changed. The PDF engine accepts unfiltered streams and single `/FlateDecode` streams; it rejects other stream filters and multi-filter chains.
 
 The current engine limits are:
 

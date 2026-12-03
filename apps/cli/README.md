@@ -14,7 +14,7 @@ npx pdf-scrubber@latest
 For a reproducible stable release:
 
 ```bash
-npx pdf-scrubber@1.3.1
+npx pdf-scrubber@1.4.0
 ```
 
 For an optional global installation:
@@ -36,3 +36,5 @@ Use **Auto** to fit a longer text replacement, then choose **Apply**. You can
 also insert a local PNG or JPEG, move it and resize it on the page. Choose
 **Save** to overwrite the open PDF where the browser permits it, or **Save as...**
 to save another file. In download-only browsers the original is not changed.
+
+On supported tagged pages, add a meaningful image with alternative text and choose its position in the reading order, or mark it as decorative to leave the reading order unchanged.
