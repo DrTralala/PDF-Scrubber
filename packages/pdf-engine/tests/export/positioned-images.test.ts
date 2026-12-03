@@ -2,18 +2,24 @@ import { readFile } from 'node:fs/promises';
 
 import { createCanvas } from '@napi-rs/canvas';
 import {
+  PDFArray,
   PDFBool,
   PDFDict,
   PDFDocument,
   PDFHexString,
   PDFName,
   PDFNumber,
+  PDFOperator,
+  PDFOperatorNames,
   PDFPage,
   PDFRawStream,
+  PDFRef,
   PDFStream,
+  PDFString,
   StandardFonts,
   concatTransformationMatrix,
   degrees,
+  endMarkedContent,
 } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PNG } from 'pngjs';
@@ -23,7 +29,12 @@ import { PdfEngineSessions } from '../../src/engine';
 import { PROVISIONAL_LIMITS } from '../../src/limits';
 import { spanAddressKey } from '../../src/model';
 import { ObjectStore } from '../../src/pdf/object-store';
+import {
+  resolveReadingAnchor,
+  type ImageAccessibility,
+} from '../../src/pdf/image-structure';
 import { detectDocumentPolicy } from '../../src/pdf/policy';
+import { tokeniseContentStream } from '../../src/content/tokeniser';
 import type { RuntimeValidationEvidence } from '../../src/validation/pdfjs-validator';
 
 const FONT_PATH = 'node_modules/@fontsource/noto-sans/files/noto-sans-latin-400-normal.woff';
@@ -36,6 +47,7 @@ type TestPlacement = Readonly<{
   bounds: Readonly<{ x: number; y: number; width: number; height: number }>;
   format: 'png' | 'jpeg';
   bytes: Uint8Array;
+  accessibility?: ImageAccessibility;
 }>;
 
 type RenderedPage = Readonly<{
@@ -196,6 +208,220 @@ async function createPdfWithSharedPageResources(): Promise<Uint8Array> {
   return document.save({ useObjectStreams: false, addDefaultPage: false });
 }
 
+async function createTaggedParagraphPdf(options: Readonly<{
+  mismatchParentTree?: boolean;
+  cyclicStructure?: boolean;
+  customParagraphRole?: boolean;
+  inheritedPage?: boolean;
+  useMcr?: boolean;
+  nestedParentTree?: boolean;
+  includeObjectReference?: boolean;
+  duplicateParentTreeKey?: boolean;
+  directHeadingAfterSection?: boolean;
+  missingPageMapping?: boolean;
+  paragraphActualText?: boolean;
+  inlineStrong?: boolean;
+  noSafeAnchorParent?: boolean;
+}> = {}): Promise<Uint8Array> {
+  const document = await PDFDocument.create();
+  const page = document.addPage([200, 200]);
+  const context = document.context;
+  const structureTree = PDFDict.withContext(context);
+  structureTree.set(PDFName.of('Type'), PDFName.of('StructTreeRoot'));
+  const structureTreeRef = context.register(structureTree);
+  const documentElement = PDFDict.withContext(context);
+  documentElement.set(PDFName.of('Type'), PDFName.of('StructElem'));
+  documentElement.set(PDFName.of('S'), PDFName.of('Document'));
+  documentElement.set(PDFName.of('P'), structureTreeRef);
+  const documentElementRef = context.register(documentElement);
+  const section = PDFDict.withContext(context);
+  section.set(PDFName.of('Type'), PDFName.of('StructElem'));
+  section.set(PDFName.of('S'), PDFName.of(options.noSafeAnchorParent ? 'NonStruct' : 'Sect'));
+  section.set(PDFName.of('P'), documentElementRef);
+  if (options.inheritedPage) section.set(PDFName.of('Pg'), page.ref);
+  const sectionRef = context.register(section);
+  const paragraphContentOwners: ReturnType<typeof context.register>[] = [];
+  const paragraphs = [0, 1].map((mcid) => {
+    const paragraph = PDFDict.withContext(context);
+    paragraph.set(PDFName.of('Type'), PDFName.of('StructElem'));
+    paragraph.set(PDFName.of('S'), PDFName.of(options.customParagraphRole ? 'BodyPara' : 'P'));
+    paragraph.set(PDFName.of('P'), sectionRef);
+    if (!options.inheritedPage) paragraph.set(PDFName.of('Pg'), page.ref);
+    if (options.paragraphActualText) {
+      paragraph.set(
+        PDFName.of('ActualText'),
+        PDFHexString.fromText(mcid === 0 ? 'First paragraph excerpt' : 'Second paragraph excerpt'),
+      );
+    }
+    const contentItem = options.useMcr
+      ? (() => {
+          const mcr = PDFDict.withContext(context);
+          mcr.set(PDFName.of('Type'), PDFName.of('MCR'));
+          mcr.set(PDFName.of('MCID'), PDFNumber.of(options.mismatchParentTree && mcid === 0 ? 2 : mcid));
+          return mcr;
+        })()
+      : PDFNumber.of(options.mismatchParentTree && mcid === 0 ? 2 : mcid);
+    const paragraphRef = context.register(paragraph);
+    if (options.inlineStrong) {
+      const strong = PDFDict.withContext(context);
+      strong.set(PDFName.of('Type'), PDFName.of('StructElem'));
+      strong.set(PDFName.of('S'), PDFName.of('Strong'));
+      strong.set(PDFName.of('P'), paragraphRef);
+      strong.set(PDFName.of('K'), contentItem);
+      const strongRef = context.register(strong);
+      paragraph.set(PDFName.of('K'), strongRef);
+      paragraphContentOwners.push(strongRef);
+    } else {
+      paragraph.set(PDFName.of('K'), contentItem);
+      paragraphContentOwners.push(paragraphRef);
+    }
+    return paragraphRef;
+  });
+  const sectionKids = PDFArray.withContext(context);
+  for (const paragraph of paragraphs) sectionKids.push(paragraph);
+  let annotationRef: ReturnType<typeof context.register> | undefined;
+  let linkRef: ReturnType<typeof context.register> | undefined;
+  if (options.includeObjectReference) {
+    const annotation = PDFDict.withContext(context);
+    annotation.set(PDFName.of('Type'), PDFName.of('Annot'));
+    annotation.set(PDFName.of('Subtype'), PDFName.of('Link'));
+    annotation.set(PDFName.of('StructParent'), PDFNumber.of(1));
+    annotation.set(PDFName.of('P'), page.ref);
+    annotationRef = context.register(annotation);
+    const objectReference = PDFDict.withContext(context);
+    objectReference.set(PDFName.of('Type'), PDFName.of('OBJR'));
+    objectReference.set(PDFName.of('Obj'), annotationRef);
+    const link = PDFDict.withContext(context);
+    link.set(PDFName.of('Type'), PDFName.of('StructElem'));
+    link.set(PDFName.of('S'), PDFName.of('Link'));
+    link.set(PDFName.of('P'), sectionRef);
+    link.set(PDFName.of('Pg'), page.ref);
+    link.set(PDFName.of('K'), objectReference);
+    linkRef = context.register(link);
+    sectionKids.push(linkRef);
+  }
+  section.set(PDFName.of('K'), options.cyclicStructure ? sectionRef : sectionKids);
+  let directHeadingRef: ReturnType<typeof context.register> | undefined;
+  if (options.directHeadingAfterSection) {
+    const heading = PDFDict.withContext(context);
+    heading.set(PDFName.of('Type'), PDFName.of('StructElem'));
+    heading.set(PDFName.of('S'), PDFName.of('H1'));
+    heading.set(PDFName.of('P'), documentElementRef);
+    heading.set(PDFName.of('Pg'), page.ref);
+    heading.set(PDFName.of('K'), PDFNumber.of(2));
+    directHeadingRef = context.register(heading);
+    const documentKids = PDFArray.withContext(context);
+    documentKids.push(sectionRef);
+    documentKids.push(directHeadingRef);
+    documentElement.set(PDFName.of('K'), documentKids);
+  } else {
+    documentElement.set(PDFName.of('K'), sectionRef);
+  }
+  structureTree.set(PDFName.of('K'), documentElementRef);
+
+  const parentTree = PDFDict.withContext(context);
+  const parentEntries = PDFArray.withContext(context);
+  parentEntries.push(paragraphContentOwners[0]!);
+  parentEntries.push(paragraphContentOwners[1]!);
+  if (directHeadingRef !== undefined) parentEntries.push(directHeadingRef);
+  const numberTreeEntries = PDFArray.withContext(context);
+  if (!options.missingPageMapping) {
+    numberTreeEntries.push(PDFNumber.of(0));
+    numberTreeEntries.push(parentEntries);
+  }
+  if (annotationRef !== undefined && linkRef !== undefined) {
+    numberTreeEntries.push(PDFNumber.of(1));
+    numberTreeEntries.push(linkRef);
+  }
+  if (options.duplicateParentTreeKey) {
+    numberTreeEntries.push(PDFNumber.of(0));
+    numberTreeEntries.push(parentEntries);
+  }
+  if (options.nestedParentTree) {
+    const leaf = PDFDict.withContext(context);
+    leaf.set(PDFName.of('Nums'), numberTreeEntries);
+    const kids = PDFArray.withContext(context);
+    kids.push(context.register(leaf));
+    parentTree.set(PDFName.of('Kids'), kids);
+    const limits = PDFArray.withContext(context);
+    limits.push(PDFNumber.of(0));
+    limits.push(PDFNumber.of(annotationRef === undefined ? 0 : 1));
+    parentTree.set(PDFName.of('Limits'), limits);
+  } else {
+    parentTree.set(PDFName.of('Nums'), numberTreeEntries);
+  }
+  structureTree.set(PDFName.of('ParentTree'), context.register(parentTree));
+  page.node.set(PDFName.of('StructParents'), PDFNumber.of(0));
+  if (options.customParagraphRole) {
+    const roleMap = PDFDict.withContext(context);
+    roleMap.set(PDFName.of('BodyPara'), PDFName.of('P'));
+    structureTree.set(PDFName.of('RoleMap'), roleMap);
+  }
+
+  const markInfo = PDFDict.withContext(context);
+  markInfo.set(PDFName.of('Marked'), PDFBool.True);
+  document.catalog.set(PDFName.of('MarkInfo'), markInfo);
+  document.catalog.set(PDFName.of('StructTreeRoot'), structureTreeRef);
+  for (const mcid of [0, 1]) {
+    const properties = PDFDict.withContext(context);
+    properties.set(PDFName.of('MCID'), PDFNumber.of(mcid));
+    page.pushOperators(PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+      PDFName.of('P'),
+      properties as unknown as PDFArray,
+    ]), endMarkedContent());
+  }
+  return document.save({ useObjectStreams: false, addDefaultPage: false });
+}
+
+async function createTwoPageTaggedPdf(): Promise<Uint8Array> {
+  const document = await PDFDocument.create();
+  const pages = [document.addPage([200, 200]), document.addPage([200, 200])];
+  const context = document.context;
+  const structureTree = PDFDict.withContext(context);
+  structureTree.set(PDFName.of('Type'), PDFName.of('StructTreeRoot'));
+  const structureTreeRef = context.register(structureTree);
+  const documentElement = PDFDict.withContext(context);
+  documentElement.set(PDFName.of('Type'), PDFName.of('StructElem'));
+  documentElement.set(PDFName.of('S'), PDFName.of('Document'));
+  documentElement.set(PDFName.of('P'), structureTreeRef);
+  const documentElementRef = context.register(documentElement);
+  const section = PDFDict.withContext(context);
+  section.set(PDFName.of('Type'), PDFName.of('StructElem'));
+  section.set(PDFName.of('S'), PDFName.of('Sect'));
+  section.set(PDFName.of('P'), documentElementRef);
+  const sectionRef = context.register(section);
+  const paragraphs = pages.map((page, pageIndex) => {
+    const paragraph = PDFDict.withContext(context);
+    paragraph.set(PDFName.of('Type'), PDFName.of('StructElem'));
+    paragraph.set(PDFName.of('S'), PDFName.of('P'));
+    paragraph.set(PDFName.of('P'), sectionRef);
+    paragraph.set(PDFName.of('Pg'), page.ref);
+    paragraph.set(PDFName.of('K'), PDFNumber.of(0));
+    page.node.set(PDFName.of('StructParents'), PDFNumber.of(pageIndex));
+    return context.register(paragraph);
+  });
+  const sectionKids = PDFArray.withContext(context);
+  for (const paragraph of paragraphs) sectionKids.push(paragraph);
+  section.set(PDFName.of('K'), sectionKids);
+  documentElement.set(PDFName.of('K'), sectionRef);
+  structureTree.set(PDFName.of('K'), documentElementRef);
+  const numberTreeEntries = PDFArray.withContext(context);
+  paragraphs.forEach((paragraph, pageIndex) => {
+    const parentEntries = PDFArray.withContext(context);
+    parentEntries.push(paragraph);
+    numberTreeEntries.push(PDFNumber.of(pageIndex));
+    numberTreeEntries.push(parentEntries);
+  });
+  const parentTree = PDFDict.withContext(context);
+  parentTree.set(PDFName.of('Nums'), numberTreeEntries);
+  structureTree.set(PDFName.of('ParentTree'), context.register(parentTree));
+  const markInfo = PDFDict.withContext(context);
+  markInfo.set(PDFName.of('Marked'), PDFBool.True);
+  document.catalog.set(PDFName.of('MarkInfo'), markInfo);
+  document.catalog.set(PDFName.of('StructTreeRoot'), structureTreeRef);
+  return document.save({ useObjectStreams: false, addDefaultPage: false });
+}
+
 async function renderPage(bytes: Uint8Array, pageIndex = 0): Promise<RenderedPage> {
   const ownedBytes = new Uint8Array(bytes.byteLength);
   ownedBytes.set(bytes);
@@ -322,7 +548,466 @@ async function assertMetadataPreserved(
   expect((outputXmp as PDFRawStream).contents).toEqual(XMP_PACKET);
 }
 
+function resolveObject(document: PDFDocument, value: unknown): unknown {
+  return value instanceof PDFRef ? document.context.lookup(value) : value;
+}
+
+function parentTreeValue(document: PDFDocument, key: number): unknown {
+  const root = document.catalog.lookup(PDFName.of('StructTreeRoot'), PDFDict);
+  const parentTree = resolveObject(document, root.get(PDFName.of('ParentTree')));
+  if (!(parentTree instanceof PDFDict)) throw new Error('Parent tree is unavailable');
+  const visit = (node: PDFDict): unknown => {
+    const numbers = resolveObject(document, node.get(PDFName.of('Nums')));
+    if (numbers instanceof PDFArray) {
+      for (let index = 0; index + 1 < numbers.size(); index += 2) {
+        const number = resolveObject(document, numbers.get(index));
+        if (number instanceof PDFNumber && number.asNumber() === key) {
+          return numbers.get(index + 1);
+        }
+      }
+      return undefined;
+    }
+    const kids = resolveObject(document, node.get(PDFName.of('Kids')));
+    if (!(kids instanceof PDFArray)) return undefined;
+    for (const child of kids.asArray()) {
+      const resolved = resolveObject(document, child);
+      if (resolved instanceof PDFDict) {
+        const result = visit(resolved);
+        if (result !== undefined) return result;
+      }
+    }
+    return undefined;
+  };
+  return visit(parentTree);
+}
+
+function structureSectionChildRoles(document: PDFDocument): string[] {
+  const root = document.catalog.lookup(PDFName.of('StructTreeRoot'), PDFDict);
+  const documentElement = resolveObject(document, root.get(PDFName.of('K')));
+  if (!(documentElement instanceof PDFDict)) throw new Error('Document structure is unavailable');
+  const section = resolveObject(document, documentElement.get(PDFName.of('K')));
+  if (!(section instanceof PDFDict)) throw new Error('Section structure is unavailable');
+  const children = resolveObject(document, section.get(PDFName.of('K')));
+  const rawChildren = children instanceof PDFArray ? children.asArray() : [children];
+  return rawChildren.map((child) => {
+    const element = resolveObject(document, child);
+    if (!(element instanceof PDFDict)) throw new Error('Unexpected section child');
+    return element.lookup(PDFName.of('S'), PDFName).decodeText();
+  });
+}
+
+async function pdfJsSectionChildRoles(bytes: Uint8Array): Promise<string[]> {
+  const loadingTask = getDocument({
+    data: new Uint8Array(bytes),
+    useWasm: true,
+    verbosity: 0,
+    disableFontFace: true,
+  });
+  try {
+    const document = await loadingTask.promise;
+    const tree = await (await document.getPage(1)).getStructTree();
+    const findSection = (node: unknown): { children: readonly unknown[] } | null => {
+      if (node === null || typeof node !== 'object') return null;
+      const candidate = node as { role?: unknown; children?: unknown };
+      if (candidate.role === 'Sect' && Array.isArray(candidate.children)) {
+        return { children: candidate.children };
+      }
+      if (!Array.isArray(candidate.children)) return null;
+      for (const child of candidate.children) {
+        const found = findSection(child);
+        if (found !== null) return found;
+      }
+      return null;
+    };
+    const section = findSection(tree);
+    if (section === null) throw new Error('PDF.js section structure is unavailable');
+    return section.children.map((child) => {
+      if (child === null || typeof child !== 'object') throw new Error('Unexpected PDF.js child');
+      const candidate = child as { role?: unknown; type?: unknown };
+      return typeof candidate.role === 'string'
+        ? candidate.role
+        : `content:${String(candidate.type)}`;
+    });
+  } finally {
+    await loadingTask.destroy();
+  }
+}
+
+async function appendedPageOperations(bytes: Uint8Array) {
+  const store = await ObjectStore.open(bytes, PROVISIONAL_LIMITS);
+  const pageStreams = store.listPageStreams(0).filter(({ path }) =>
+    path.length === 1 && path[0]?.kind === 'pageContents');
+  const appended = pageStreams[pageStreams.length - 1];
+  if (appended === undefined) throw new Error('Appended page stream is unavailable');
+  return tokeniseContentStream(appended.decodedBytes, PROVISIONAL_LIMITS);
+}
+
 describe('positioned image PDF export', () => {
+  test('exposes safe paragraph anchors for a tagged page', async () => {
+    const engine = await createEngine();
+    const opened = await engine.openDocument(await createTaggedParagraphPdf({
+      customParagraphRole: true,
+      inheritedPage: true,
+      useMcr: true,
+      nestedParentTree: true,
+      includeObjectReference: true,
+    }));
+    const pageCapability = opened.imageCapabilities[0]!;
+
+    expect(opened.imageInsertionAllowed).toBe(false);
+    expect(pageCapability.kind).toBe('tagged');
+    if (pageCapability.kind !== 'tagged') return;
+    expect(pageCapability.anchors.map(({ role }) => role)).toEqual(['P', 'P']);
+    expect(new Set(pageCapability.anchors.map(({ id }) => id)).size).toBe(2);
+    expect(pageCapability.anchors.map(({ label }) => label)).toEqual(['P 1', 'P 2']);
+    expect(pageCapability.anchors.every(({ id }) => /^image-anchor-v1:0:\d+:\d+:\d+:\d+$/.test(id)))
+      .toBe(true);
+  }, 15_000);
+
+  test('re-resolves an anchor only for the page and source structure that created it', async () => {
+    const source = await createTaggedParagraphPdf();
+    const reopenedStore = await ObjectStore.open(source, PROVISIONAL_LIMITS);
+    const engine = await createEngine();
+    const opened = await engine.openDocument(source);
+    const pageCapability = opened.imageCapabilities[0]!;
+    expect(pageCapability.kind).toBe('tagged');
+    if (pageCapability.kind !== 'tagged') return;
+    const anchor = pageCapability.anchors[0]!;
+
+    expect(resolveReadingAnchor(reopenedStore, 0, anchor.id)).toMatchObject({
+      pageIndex: 0,
+      parentRef: expect.any(Object),
+      siblingRef: expect.any(Object),
+    });
+    expect(resolveReadingAnchor(reopenedStore, 1, anchor.id)).toBeNull();
+  }, 15_000);
+
+  test('writes meaningful figures and artifacts in placement order and independently reopens them', async () => {
+    const sourceBytes = await createTaggedParagraphPdf({ includeObjectReference: true });
+    const sourceCopy = sourceBytes.slice();
+    const image = quadrantPng();
+    const engine = await createEngine();
+    const opened = await engine.openDocument(sourceBytes);
+    const capability = opened.imageCapabilities[0]!;
+    expect(capability.kind).toBe('tagged');
+    if (capability.kind !== 'tagged') return;
+    const anchorId = capability.anchors[0]!.id;
+    const placements: readonly TestPlacement[] = [
+      {
+        pageIndex: 0,
+        bounds: { x: 12, y: 18, width: 32, height: 28 },
+        format: 'png',
+        bytes: image,
+        accessibility: { kind: 'meaningful', alt: '温度の変化 — café', anchorId, side: 'after' },
+      },
+      {
+        pageIndex: 0,
+        bounds: { x: 55, y: 18, width: 32, height: 28 },
+        format: 'png',
+        bytes: image,
+        accessibility: { kind: 'decorative' },
+      },
+      {
+        pageIndex: 0,
+        bounds: { x: 98, y: 18, width: 32, height: 28 },
+        format: 'png',
+        bytes: image,
+        accessibility: { kind: 'meaningful', alt: '第二の図', anchorId, side: 'after' },
+      },
+    ];
+
+    const outputBytes = new Uint8Array(await engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      placements,
+    ));
+    const source = await PDFDocument.load(sourceBytes, { updateMetadata: false });
+    const output = await PDFDocument.load(outputBytes, { updateMetadata: false });
+    const sourceParent = resolveObject(source, parentTreeValue(source, 0));
+    const outputParent = resolveObject(output, parentTreeValue(output, 0));
+    const annotationSource = resolveObject(source, parentTreeValue(source, 1));
+    const annotationOutput = resolveObject(output, parentTreeValue(output, 1));
+
+    expect(sourceBytes).toEqual(sourceCopy);
+    expect(structureSectionChildRoles(source)).toEqual(['P', 'P', 'Link']);
+    expect(structureSectionChildRoles(output)).toEqual(['P', 'Figure', 'Figure', 'P', 'Link']);
+    expect(await pdfJsSectionChildRoles(outputBytes)).toEqual(['P', 'Figure', 'Figure', 'P']);
+    expect(sourceParent).toBeInstanceOf(PDFArray);
+    expect(outputParent).toBeInstanceOf(PDFArray);
+    if (!(sourceParent instanceof PDFArray) || !(outputParent instanceof PDFArray)) return;
+    expect(outputParent.size()).toBe(4);
+    expect(outputParent.get(0).toString()).toBe(sourceParent.get(0).toString());
+    expect(outputParent.get(1).toString()).toBe(sourceParent.get(1).toString());
+    for (const [index, expectedAlt] of [
+      [2, '温度の変化 — café'],
+      [3, '第二の図'],
+    ] as const) {
+      const figureReference = outputParent.get(index);
+      expect(figureReference).toBeInstanceOf(PDFRef);
+      if (!(figureReference instanceof PDFRef)) return;
+      const figure = output.context.lookup(figureReference, PDFDict);
+      expect(figure.lookup(PDFName.of('S'), PDFName).decodeText()).toBe('Figure');
+      expect(figure.lookup(PDFName.of('K'), PDFNumber).asNumber()).toBe(index);
+      expect(figure.lookup(PDFName.of('Alt'), PDFString, PDFHexString).decodeText()).toBe(expectedAlt);
+      const figureParent = figure.get(PDFName.of('P'));
+      expect(figureParent).toBeInstanceOf(PDFRef);
+      if (!(figureParent instanceof PDFRef)) return;
+      expect(output.context.lookup(figureParent, PDFDict)
+        .lookup(PDFName.of('S'), PDFName).decodeText()).toBe('Sect');
+      expect(figure.get(PDFName.of('Pg'))?.toString()).toBe(output.getPage(0).ref.toString());
+    }
+    expect(annotationOutput?.toString()).toBe(annotationSource?.toString());
+
+    const operations = await appendedPageOperations(outputBytes);
+    expect(operations.map(({ operator }) => operator)).toEqual([
+      'BDC', 'q', 'cm', 'Do', 'Q', 'EMC',
+      'BMC', 'q', 'cm', 'Do', 'Q', 'EMC',
+      'BDC', 'q', 'cm', 'Do', 'Q', 'EMC',
+    ]);
+    expect(operations[0]?.operands[1]).toMatchObject({
+      kind: 'dictionary',
+      entries: [[{ kind: 'name', value: 'MCID' }, { kind: 'number', value: 2 }]],
+    });
+    expect(operations[6]?.operands[0]).toMatchObject({ kind: 'name', value: 'Artifact' });
+    expect(operations[12]?.operands[1]).toMatchObject({
+      kind: 'dictionary',
+      entries: [[{ kind: 'name', value: 'MCID' }, { kind: 'number', value: 3 }]],
+    });
+    expect(output.getPage(0).node.Resources()?.lookupMaybe(PDFName.of('XObject'), PDFDict)?.entries())
+      .toHaveLength(1);
+    const rendered = await renderPage(outputBytes);
+    for (const placement of placements) expectImageCorners(rendered, placement.bounds);
+  }, 25_000);
+
+  test('keeps the tagged structure and parent tree unchanged for artifact-only insertion', async () => {
+    const sourceBytes = await createTaggedParagraphPdf();
+    const engine = await createEngine();
+    const opened = await engine.openDocument(sourceBytes);
+    const outputBytes = new Uint8Array(await engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      [{
+        pageIndex: 0,
+        bounds: { x: 12, y: 18, width: 32, height: 28 },
+        format: 'png',
+        bytes: quadrantPng(),
+        accessibility: { kind: 'decorative' },
+      }],
+    ));
+    const source = await PDFDocument.load(sourceBytes, { updateMetadata: false });
+    const output = await PDFDocument.load(outputBytes, { updateMetadata: false });
+    const sourceParent = resolveObject(source, parentTreeValue(source, 0));
+    const outputParent = resolveObject(output, parentTreeValue(output, 0));
+
+    expect(structureSectionChildRoles(output)).toEqual(structureSectionChildRoles(source));
+    expect(await pdfJsSectionChildRoles(outputBytes)).toEqual(await pdfJsSectionChildRoles(sourceBytes));
+    expect(sourceParent).toBeInstanceOf(PDFArray);
+    expect(outputParent).toBeInstanceOf(PDFArray);
+    if (!(sourceParent instanceof PDFArray) || !(outputParent instanceof PDFArray)) return;
+    expect(outputParent.size()).toBe(sourceParent.size());
+    expect(outputParent.asArray().map(String)).toEqual(sourceParent.asArray().map(String));
+    expect((await appendedPageOperations(outputBytes)).map(({ operator }) => operator)).toEqual([
+      'BMC', 'q', 'cm', 'Do', 'Q', 'EMC',
+    ]);
+  }, 20_000);
+
+  test('allows decorative export on an inspectable tagged page with no safe anchors', async () => {
+    const sourceBytes = await createTaggedParagraphPdf({ noSafeAnchorParent: true });
+    const engine = await createEngine();
+    const opened = await engine.openDocument(sourceBytes);
+    const capability = opened.imageCapabilities[0]!;
+
+    expect(capability).toEqual({ kind: 'tagged', anchors: [] });
+    const outputBytes = new Uint8Array(await engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      [{
+        pageIndex: 0,
+        bounds: { x: 12, y: 18, width: 32, height: 28 },
+        format: 'png',
+        bytes: quadrantPng(),
+        accessibility: { kind: 'decorative' },
+      }],
+    ));
+    const source = await PDFDocument.load(sourceBytes, { updateMetadata: false });
+    const output = await PDFDocument.load(outputBytes, { updateMetadata: false });
+    const sourceParent = resolveObject(source, parentTreeValue(source, 0));
+    const outputParent = resolveObject(output, parentTreeValue(output, 0));
+
+    expect(sourceParent).toBeInstanceOf(PDFArray);
+    expect(outputParent).toBeInstanceOf(PDFArray);
+    if (!(sourceParent instanceof PDFArray) || !(outputParent instanceof PDFArray)) return;
+    expect(outputParent.asArray().map(String)).toEqual(sourceParent.asArray().map(String));
+    expect((await appendedPageOperations(outputBytes)).map(({ operator }) => operator)).toEqual([
+      'BMC', 'q', 'cm', 'Do', 'Q', 'EMC',
+    ]);
+  }, 20_000);
+
+  test('rejects meaningful insertion when an inspectable tagged page has no anchor', async () => {
+    const engine = await createEngine();
+    const opened = await engine.openDocument(
+      await createTaggedParagraphPdf({ noSafeAnchorParent: true }),
+    );
+    const capability = opened.imageCapabilities[0]!;
+    expect(capability).toEqual({ kind: 'tagged', anchors: [] });
+
+    await expect(engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      [{
+        pageIndex: 0,
+        bounds: { x: 12, y: 18, width: 32, height: 28 },
+        format: 'png',
+        bytes: quadrantPng(),
+        accessibility: {
+          kind: 'meaningful',
+          alt: 'A useful description',
+          anchorId: 'no-safe-anchor',
+          side: 'after',
+        },
+      }],
+    )).rejects.toMatchObject({ code: 'MALFORMED_INPUT' });
+  }, 20_000);
+
+  test('rejects missing or malformed accessibility and unresolved or mismatched positions', async () => {
+    const engine = await createEngine();
+    const sourceBytes = await createTaggedParagraphPdf();
+    const opened = await engine.openDocument(sourceBytes);
+    const capability = opened.imageCapabilities[0]!;
+    expect(capability.kind).toBe('tagged');
+    if (capability.kind !== 'tagged') return;
+    const imagePlacement: TestPlacement = {
+      pageIndex: 0,
+      bounds: { x: 12, y: 18, width: 32, height: 28 },
+      format: 'png',
+      bytes: quadrantPng(),
+    };
+    const meaningful = {
+      kind: 'meaningful' as const,
+      alt: 'A graph',
+      anchorId: capability.anchors[0]!.id,
+      side: 'after' as const,
+    };
+
+    await expect(engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      [imagePlacement],
+    )).rejects.toMatchObject({ code: 'UNSUPPORTED_DOCUMENT' });
+    await expect(engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      [{ ...imagePlacement, accessibility: { ...meaningful, alt: ' \n\t ' } }],
+    )).rejects.toMatchObject({ code: 'MALFORMED_INPUT' });
+    await expect(engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      [{
+        ...imagePlacement,
+        accessibility: { kind: 'unknown' } as unknown as ImageAccessibility,
+      }],
+    )).rejects.toMatchObject({ code: 'MALFORMED_INPUT' });
+    await expect(engine.exportPositionedImages(
+      opened.documentId,
+      opened.revision,
+      [{ ...imagePlacement, accessibility: { ...meaningful, anchorId: 'stale-anchor' } }],
+    )).rejects.toMatchObject({ code: 'MALFORMED_INPUT' });
+
+    const twoPages = await engine.openDocument(await createTwoPageTaggedPdf());
+    const firstPage = twoPages.imageCapabilities[0]!;
+    expect(firstPage.kind).toBe('tagged');
+    if (firstPage.kind !== 'tagged') return;
+    await expect(engine.exportPositionedImages(
+      twoPages.documentId,
+      twoPages.revision,
+      [{
+        ...imagePlacement,
+        pageIndex: 1,
+        accessibility: {
+          kind: 'meaningful',
+          alt: 'An image on the wrong page',
+          anchorId: firstPage.anchors[0]!.id,
+          side: 'after',
+        },
+      }],
+    )).rejects.toMatchObject({ code: 'MALFORMED_INPUT' });
+  }, 20_000);
+
+  test('uses a short local ActualText excerpt in anchor labels when present', async () => {
+    const engine = await createEngine();
+    const opened = await engine.openDocument(await createTaggedParagraphPdf({ paragraphActualText: true }));
+    const pageCapability = opened.imageCapabilities[0]!;
+
+    expect(pageCapability.kind).toBe('tagged');
+    if (pageCapability.kind !== 'tagged') return;
+    expect(pageCapability.anchors.map(({ label }) => label)).toEqual([
+      'P 1: First paragraph excerpt',
+      'P 2: Second paragraph excerpt',
+    ]);
+  }, 15_000);
+
+  test('accepts a known PDF structure role nested within a paragraph', async () => {
+    const engine = await createEngine();
+    const opened = await engine.openDocument(await createTaggedParagraphPdf({ inlineStrong: true }));
+    const pageCapability = opened.imageCapabilities[0]!;
+
+    expect(pageCapability.kind).toBe('tagged');
+    if (pageCapability.kind !== 'tagged') return;
+    expect(pageCapability.anchors.map(({ role }) => role)).toEqual(['P', 'P']);
+  }, 15_000);
+
+  test('returns page anchors in the structure tree reading order', async () => {
+    const engine = await createEngine();
+    const opened = await engine.openDocument(await createTaggedParagraphPdf({
+      directHeadingAfterSection: true,
+    }));
+    const pageCapability = opened.imageCapabilities[0]!;
+
+    expect(pageCapability.kind).toBe('tagged');
+    if (pageCapability.kind !== 'tagged') return;
+    expect(pageCapability.anchors.map(({ role }) => role)).toEqual(['P', 'P', 'H1']);
+  }, 15_000);
+
+  test('returns independent capabilities and ids for each target page', async () => {
+    const engine = await createEngine();
+    const opened = await engine.openDocument(await createTwoPageTaggedPdf());
+
+    expect(opened.imageCapabilities).toHaveLength(2);
+    expect(opened.imageCapabilities.map(({ kind }) => kind)).toEqual(['tagged', 'tagged']);
+    const first = opened.imageCapabilities[0]!;
+    const second = opened.imageCapabilities[1]!;
+    expect(first.kind).toBe('tagged');
+    expect(second.kind).toBe('tagged');
+    if (first.kind !== 'tagged' || second.kind !== 'tagged') return;
+    expect(first.anchors.map(({ role }) => role)).toEqual(['P']);
+    expect(second.anchors.map(({ role }) => role)).toEqual(['P']);
+    expect(first.anchors[0]?.id).not.toBe(second.anchors[0]?.id);
+  }, 15_000);
+
+  test.each([
+    ['a mismatched MCID parent-tree entry', { mismatchParentTree: true }],
+    ['a cyclic structure branch', { cyclicStructure: true }],
+    ['conflicting parent-tree keys', { duplicateParentTreeKey: true }],
+    ['a missing page parent-tree key', { includeObjectReference: true, missingPageMapping: true }],
+  ] as const)('keeps opening available but blocks %s', async (_label, options) => {
+    const engine = await createEngine();
+    const opened = await engine.openDocument(await createTaggedParagraphPdf(options));
+
+    expect(opened.imageInsertionAllowed).toBe(false);
+    expect(opened.imageCapabilities).toHaveLength(1);
+    expect(opened.imageCapabilities[0]).toMatchObject({ kind: 'blocked' });
+  }, 15_000);
+
+  test('blocks anchor inspection when structure traversal exceeds the configured depth', async () => {
+    const engine = await createEngine(true, {
+      ...PROVISIONAL_LIMITS,
+      maxNestingDepth: 1,
+    });
+    const opened = await engine.openDocument(await createTaggedParagraphPdf());
+
+    expect(opened.imageCapabilities[0]).toMatchObject({ kind: 'blocked' });
+  }, 15_000);
+
   test('exports an image-only document without creating Info metadata', async () => {
     const sourceBytes = await createSourcePdf({ info: false });
     const sourceCopy = sourceBytes.slice();
@@ -336,6 +1021,7 @@ describe('positioned image PDF export', () => {
     const engine = await createEngine();
     const opened = await engine.openDocument(sourceBytes);
     expect(opened.imageInsertionAllowed).toBe(true);
+    expect(opened.imageCapabilities).toEqual([{ kind: 'plain' }]);
 
     const exported = new Uint8Array(await engine.exportPositionedImages(
       opened.documentId,
@@ -446,6 +1132,7 @@ describe('positioned image PDF export', () => {
     const engine = await createEngine();
     const opened = await engine.openDocument(sourceBytes);
     expect(opened.imageInsertionAllowed).toBe(false);
+    expect(opened.imageCapabilities[0]).toMatchObject({ kind: 'blocked' });
 
     const failure = await engine.exportPositionedImages(
       opened.documentId,

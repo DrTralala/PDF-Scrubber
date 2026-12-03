@@ -8,8 +8,8 @@ import type { EditorController } from '../session/editor-controller';
 
 function readyController(
   overrides: Partial<EditorSnapshot> = {},
-): EditorController {
-  const snapshot: EditorSnapshot = {
+): EditorController & Readonly<{ publish(patch: Partial<EditorSnapshot>): void }> {
+  let snapshot: EditorSnapshot = {
     phase: 'ready',
     generation: 1,
     fileName: 'report.pdf',
@@ -28,6 +28,8 @@ function readyController(
     acceptSubstitution: false,
     preview: null,
     richEditor: null,
+    imageCapability: { kind: 'plain' },
+    imageDraft: null,
     images: [],
     selectedImageId: null,
     imageError: null,
@@ -42,9 +44,17 @@ function readyController(
     error: null,
     ...overrides,
   };
+  const listeners = new Set<() => void>();
   return {
     getSnapshot: () => snapshot,
-    subscribe: () => () => undefined,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    publish: (patch: Partial<EditorSnapshot>) => {
+      snapshot = { ...snapshot, ...patch };
+      for (const listener of listeners) listener();
+    },
     close: vi.fn().mockResolvedValue(undefined),
     save: vi.fn().mockResolvedValue(undefined),
     saveAs: vi.fn().mockResolvedValue(undefined),
@@ -64,9 +74,14 @@ function readyController(
     canInsertImages: vi.fn(() => true),
     registerFont: vi.fn(),
     insertImage: vi.fn().mockResolvedValue(undefined),
+    confirmImageAccessibility: vi.fn(() => true),
+    cancelImageAccessibilityDraft: vi.fn(),
+    editImageAccessibility: vi.fn(),
     reset: vi.fn().mockResolvedValue(undefined),
     reportDisplayError: vi.fn(),
-  } as unknown as EditorController;
+  } as unknown as EditorController & Readonly<{
+    publish(patch: Partial<EditorSnapshot>): void;
+  }>;
 }
 
 afterEach(() => {
@@ -198,6 +213,260 @@ it('announces image validation errors inside the editor', () => {
   render(<App controller={readyController({ imageError: 'Choose a readable PNG or JPEG image.' })} />);
 
   expect(screen.getByRole('alert').textContent).toBe('Choose a readable PNG or JPEG image.');
+});
+
+it('shows blocked image capability beside the disabled action without raising an open alert', () => {
+  render(<App controller={readyController({
+    imageCapability: { kind: 'blocked', reason: 'Tagged structure could not be safely inspected.' },
+  })} />);
+
+  expect(screen.getByRole('button', { name: 'Insert image' })).toHaveProperty('disabled', true);
+  expect(screen.getByText('Tagged structure could not be safely inspected.')).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByRole('dialog', { name: /image/i })).toBeNull();
+});
+
+it('offers labelled, initially unselected placement choices and validates meaningful fields', async () => {
+  const controller = readyController({
+    imageCapability: { kind: 'tagged', anchors: [
+      { id: 'p1', role: 'P', label: 'First paragraph: Overview' },
+    ] },
+    imageDraft: {
+      id: 'image-draft-1',
+      pageIndex: 0,
+      bounds: { x: 10, y: 20, width: 160, height: 80 },
+      format: 'png',
+      previewUrl: 'blob:draft',
+      initialAccessibility: null,
+      editingImageId: null,
+    },
+  });
+  render(<App controller={controller} />);
+
+  const decorative = screen.getByRole('radio', { name: 'Decorative image' }) as HTMLInputElement;
+  const meaningful = screen.getByRole('radio', { name: 'Meaningful image' }) as HTMLInputElement;
+  expect(decorative.checked).toBe(false);
+  expect(meaningful.checked).toBe(false);
+  expect(screen.getByLabelText('Alternative text')).toBeTruthy();
+  const anchor = screen.getByRole('combobox', { name: 'Reading anchor' });
+  expect(anchor.textContent).toContain('P: First paragraph: Overview');
+  const position = screen.getByRole('combobox', { name: 'Position in reading order' }) as HTMLSelectElement;
+  const confirm = screen.getByRole('button', { name: 'Add image' });
+  expect(confirm).toHaveProperty('disabled', true);
+
+  await userEvent.click(meaningful);
+  expect(confirm).toHaveProperty('disabled', true);
+  await userEvent.type(screen.getByLabelText('Alternative text'), 'A process diagram');
+  expect(confirm).toHaveProperty('disabled', true);
+  await userEvent.selectOptions(anchor, 'p1');
+  expect(confirm).toHaveProperty('disabled', false);
+
+  expect(position).toHaveProperty('disabled', false);
+  expect(position.querySelectorAll('option')).toHaveLength(2);
+  await userEvent.selectOptions(position, 'after');
+  expect(position.value).toBe('after');
+  await userEvent.click(confirm);
+  expect(controller.confirmImageAccessibility).toHaveBeenCalledWith({
+    kind: 'meaningful',
+    alt: 'A process diagram',
+    anchorId: 'p1',
+    side: 'after',
+  });
+});
+
+it('allows decorative images without text or a reading anchor', async () => {
+  const controller = readyController({
+    imageCapability: { kind: 'tagged', anchors: [] },
+    imageDraft: {
+      id: 'image-draft-1',
+      pageIndex: 0,
+      bounds: { x: 10, y: 20, width: 160, height: 80 },
+      format: 'png',
+      previewUrl: 'blob:draft',
+      initialAccessibility: null,
+      editingImageId: null,
+    },
+  });
+  render(<App controller={controller} />);
+
+  await userEvent.click(screen.getByRole('radio', { name: 'Decorative image' }));
+  expect(screen.getByRole('button', { name: 'Add image' })).toHaveProperty('disabled', false);
+  await userEvent.click(screen.getByRole('button', { name: 'Add image' }));
+  expect(controller.confirmImageAccessibility).toHaveBeenCalledWith({ kind: 'decorative' });
+  expect(controller.cancelImageAccessibilityDraft).not.toHaveBeenCalled();
+});
+
+it('explains a stale reading anchor and requires an explicit replacement', async () => {
+  const controller = readyController({
+    imageCapability: { kind: 'tagged', anchors: [
+      { id: 'p2', role: 'P', label: 'Current paragraph' },
+    ] },
+    imageDraft: {
+      id: 'image-1',
+      pageIndex: 0,
+      bounds: { x: 10, y: 20, width: 160, height: 80 },
+      format: 'png',
+      previewUrl: 'blob:placed',
+      initialAccessibility: {
+        kind: 'meaningful',
+        alt: 'Existing description',
+        anchorId: 'stale-anchor',
+        side: 'after',
+      },
+      editingImageId: 'image-1',
+    },
+  });
+  render(<App controller={controller} />);
+
+  const save = screen.getByRole('button', { name: 'Save accessibility' });
+  expect(screen.getByRole('alert').textContent)
+    .toContain('reading anchor is no longer available');
+  expect(save).toHaveProperty('disabled', true);
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Reading anchor' }), 'p2');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(save).toHaveProperty('disabled', false);
+  await userEvent.click(save);
+
+  expect(controller.confirmImageAccessibility).toHaveBeenCalledWith({
+    kind: 'meaningful',
+    alt: 'Existing description',
+    anchorId: 'p2',
+    side: 'after',
+  });
+});
+
+it('supports Escape cancellation and restores the insertion action focus', async () => {
+  const controller = readyController({
+    imageCapability: { kind: 'tagged', anchors: [] },
+    imageDraft: {
+      id: 'image-draft-1',
+      pageIndex: 0,
+      bounds: { x: 10, y: 20, width: 160, height: 80 },
+      format: 'png',
+      previewUrl: 'blob:draft',
+      initialAccessibility: null,
+      editingImageId: null,
+    },
+  });
+  const cancel = vi.fn(() => controller.publish({ imageDraft: null }));
+  Object.assign(controller, { cancelImageAccessibilityDraft: cancel });
+  render(<App controller={controller} />);
+
+  await userEvent.keyboard('{Escape}');
+
+  await waitFor(() => expect(document.activeElement)
+    .toBe(screen.getByRole('button', { name: 'Insert image' })));
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
+it('restores insertion focus after confirming a meaningful image', async () => {
+  const controller = readyController({
+    imageCapability: { kind: 'tagged', anchors: [{ id: 'p1', role: 'P', label: 'First paragraph' }] },
+    imageDraft: {
+      id: 'image-draft-1',
+      pageIndex: 0,
+      bounds: { x: 10, y: 20, width: 160, height: 80 },
+      format: 'png',
+      previewUrl: 'blob:draft',
+      initialAccessibility: null,
+      editingImageId: null,
+    },
+  });
+  const confirm = vi.fn(() => controller.publish({ imageDraft: null }));
+  Object.assign(controller, { confirmImageAccessibility: confirm });
+  render(<App controller={controller} />);
+
+  await userEvent.click(screen.getByRole('radio', { name: 'Meaningful image' }));
+  await userEvent.type(screen.getByLabelText('Alternative text'), 'A process diagram');
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Reading anchor' }), 'p1');
+  await userEvent.click(screen.getByRole('button', { name: 'Add image' }));
+
+  await waitFor(() => expect(document.activeElement)
+    .toBe(screen.getByRole('button', { name: 'Insert image' })));
+  expect(confirm).toHaveBeenCalledWith({
+    kind: 'meaningful',
+    alt: 'A process diagram',
+    anchorId: 'p1',
+    side: 'before',
+  });
+});
+
+it('does not show an accessibility prompt for ordinary untagged image insertion', () => {
+  render(<App controller={readyController({
+    imageCapability: { kind: 'plain' },
+    imageDraft: null,
+  })} />);
+
+  expect(screen.queryByRole('dialog', { name: /image/i })).toBeNull();
+});
+
+it('edits placed image accessibility and restores focus after save or cancel', async () => {
+  const original = {
+    kind: 'meaningful' as const,
+    alt: 'Original description',
+    anchorId: 'p1',
+    side: 'after' as const,
+  };
+  const image = {
+    id: 'image-1',
+    pageIndex: 0,
+    bounds: { x: 10, y: 20, width: 160, height: 80 },
+    format: 'png' as const,
+    previewUrl: 'blob:placed',
+    accessibility: original,
+  };
+  const draft = {
+    ...image,
+    initialAccessibility: original,
+    editingImageId: image.id,
+  };
+  const controller = readyController({
+    imageCapability: { kind: 'tagged', anchors: [
+      { id: 'p1', role: 'P', label: 'First paragraph' },
+      { id: 'p2', role: 'P', label: 'Second paragraph' },
+    ] },
+    images: [image],
+    selectedImageId: 'image-1',
+  });
+  const edit = vi.fn(() => controller.publish({ imageDraft: draft }));
+  const confirm = vi.fn(() => {
+    controller.publish({ imageDraft: null });
+    return true;
+  });
+  const cancel = vi.fn(() => controller.publish({ imageDraft: null }));
+  Object.assign(controller, {
+    editImageAccessibility: edit,
+    confirmImageAccessibility: confirm,
+    cancelImageAccessibilityDraft: cancel,
+  });
+  render(<App controller={controller} />);
+
+  const editButton = screen.getByRole('button', { name: 'Edit image accessibility' });
+  await userEvent.click(editButton);
+  expect(edit).toHaveBeenCalledWith('image-1');
+  expect((screen.getByRole('radio', { name: 'Meaningful image' }) as HTMLInputElement).checked)
+    .toBe(true);
+  expect(screen.getByLabelText('Alternative text')).toHaveProperty('value', 'Original description');
+  expect(screen.getByRole('combobox', { name: 'Reading anchor' })).toHaveProperty('value', 'p1');
+
+  await userEvent.clear(screen.getByLabelText('Alternative text'));
+  await userEvent.type(screen.getByLabelText('Alternative text'), 'Updated description');
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Reading anchor' }), 'p2');
+  await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Position in reading order' }), 'before');
+  await userEvent.click(screen.getByRole('button', { name: 'Save accessibility' }));
+
+  await waitFor(() => expect(document.activeElement).toBe(editButton));
+  expect(confirm).toHaveBeenCalledWith({
+    kind: 'meaningful',
+    alt: 'Updated description',
+    anchorId: 'p2',
+    side: 'before',
+  });
+
+  await userEvent.click(editButton);
+  await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(document.activeElement).toBe(editButton));
+  expect(cancel).toHaveBeenCalledTimes(1);
 });
 
 it('opens missing fonts without changing editor mode and restores launcher focus', async () => {

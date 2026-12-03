@@ -4,6 +4,7 @@ import type {
 } from '@pdf-editor/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ProductEngineClient } from './product-engine-client';
 import { WorkerTransport } from './worker-client';
 
 class FakeWorker extends EventTarget {
@@ -109,5 +110,56 @@ describe('WorkerTransport', () => {
 
     await expect(reopened).resolves.toMatchObject({ documentId: 'd2' });
     expect(factoryCalls).toBe(2);
+  });
+
+  it('sends per-placement image accessibility in the worker export request', async () => {
+    const worker = new FakeWorker();
+    const engine = new ProductEngineClient(
+      new WorkerTransport(() => worker as unknown as Worker),
+    );
+    const opened = engine.open(Uint8Array.of(1));
+    const openRequest = worker.posts[0]!.value as EngineRequest;
+    worker.respond({
+      requestId: openRequest.requestId,
+      operation: 'openDocument',
+      ok: true,
+      value: {
+        documentId: 'tagged-document',
+        fingerprint: 'tagged-fingerprint',
+        revision: 0,
+        fonts: [],
+        imageInsertionAllowed: false,
+        imageCapabilities: [{ kind: 'tagged', anchors: [] }],
+      },
+    });
+    await opened;
+
+    const accessibility = {
+      kind: 'meaningful' as const,
+      alt: 'A process diagram',
+      anchorId: 'paragraph-1',
+      side: 'after' as const,
+    };
+    const exported = engine.exportPositionedImages([{
+      pageIndex: 0,
+      bounds: { x: 10, y: 20, width: 30, height: 40 },
+      format: 'png',
+      bytes: Uint8Array.of(4, 5, 6),
+      accessibility,
+    }]);
+    const exportRequest = worker.posts[1]!.value as Extract<
+      EngineRequest,
+      { operation: 'exportPositionedImages' }
+    >;
+
+    expect(exportRequest.payload.images[0]).toMatchObject({ accessibility });
+    expect(exportRequest.documentId).toBe('tagged-document');
+    worker.respond({
+      requestId: exportRequest.requestId,
+      operation: 'exportPositionedImages',
+      ok: true,
+      value: { bytes: Uint8Array.of(9, 8, 7).buffer },
+    });
+    await expect(exported).resolves.toMatchObject({ bytes: Uint8Array.of(9, 8, 7) });
   });
 });

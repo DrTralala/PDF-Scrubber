@@ -11,6 +11,8 @@ import {
   type FontRequirement,
   type FontSourceKind,
   type HalfOpenRange,
+  type ImageAccessibility,
+  type ImageCapability,
 } from '@pdf-editor/pdf-engine';
 import type {
   RichReplacementPayload,
@@ -35,9 +37,11 @@ import {
 } from '../editing/rich-text-buffer';
 import { deriveRichFitRegion } from '../editing/rich-fit-region';
 import {
+  IMAGE_ACCESSIBILITY_REQUIRED_MESSAGE,
   IMAGE_INSERTION_POLICY_MESSAGE,
   editorError,
   type EditorError,
+  type EditorImageAccessibilityDraft,
   type EditorImagePlacement,
   type EditorSelection,
   type EditorRichFontStatus,
@@ -89,6 +93,7 @@ type SavedImage = Readonly<{
   bounds: CanonicalBounds;
   format: 'png' | 'jpeg';
   bytes: Uint8Array;
+  accessibility?: ImageAccessibility;
 }>;
 
 type SavedDocumentCheckpoint = Readonly<{
@@ -135,6 +140,8 @@ const INITIAL_STATE: EditorSnapshot = Object.freeze({
   richEditor: null,
   images: [],
   selectedImageId: null,
+  imageCapability: null,
+  imageDraft: null,
   imageError: null,
   isDownloading: false,
   isSaving: false,
@@ -188,6 +195,62 @@ function validImageBounds(bounds: CanonicalBounds): boolean {
     && bounds.height > 0
     && Number.isFinite(bounds.x + bounds.width)
     && Number.isFinite(bounds.y + bounds.height);
+}
+
+function validImageAccessibility(value: unknown, capability: ImageCapability): value is ImageAccessibility {
+  if (
+    capability.kind !== 'tagged'
+    || value === null
+    || typeof value !== 'object'
+    || Array.isArray(value)
+  ) return false;
+  const classification = value as Readonly<Record<string, unknown>>;
+  if (classification.kind === 'decorative') {
+    return Object.keys(classification).length === 1;
+  }
+  return classification.kind === 'meaningful'
+    && Object.keys(classification).length === 4
+    && typeof classification.alt === 'string'
+    && classification.alt.trim().length > 0
+    && typeof classification.anchorId === 'string'
+    && capability.anchors.some(({ id }) => id === classification.anchorId)
+    && (classification.side === 'before' || classification.side === 'after');
+}
+
+function sameImageAccessibility(
+  left: ImageAccessibility | undefined,
+  right: ImageAccessibility | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left.kind !== right.kind) return false;
+  if (left.kind === 'decorative') return true;
+  if (right.kind === 'decorative') return false;
+  return left.alt === right.alt
+    && left.anchorId === right.anchorId
+    && left.side === right.side;
+}
+
+function imageExportFailureMessage(error: unknown): string {
+  const candidate = error !== null && typeof error === 'object'
+    ? error as Readonly<{
+        message?: unknown;
+        details?: Readonly<Record<string, unknown>>;
+      }>
+    : {};
+  if (candidate.details?.reason === 'uninspectableStructureTree') {
+    return IMAGE_INSERTION_POLICY_MESSAGE;
+  }
+  if (
+    candidate.details?.reason === 'missingImageAccessibility'
+    || candidate.details?.reason === 'untaggedImageInTaggedDocument'
+  ) return IMAGE_ACCESSIBILITY_REQUIRED_MESSAGE;
+  if (
+    typeof candidate.message === 'string'
+    && /reading position.*does not match (?:its )?target page/i.test(candidate.message)
+  ) {
+    return 'This image’s reading anchor is no longer available. Edit its accessibility, choose another anchor and retry.';
+  }
+  return 'The image export failed validation. Your edits are unchanged; try again.';
 }
 
 function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
@@ -246,6 +309,8 @@ export class EditorController {
   readonly #imageAssets = new Map<string, SessionImage>();
   #imageInsertionRequest = 0;
   #imageInsertionAllowed = true;
+  #imageCapabilities: readonly ImageCapability[] = [];
+  #pendingImageDraft: SessionImage | null = null;
   #imagePlacementVersion = 0;
   #nextImageId = 1;
 
@@ -258,7 +323,7 @@ export class EditorController {
   }
 
   canInsertImages(): boolean {
-    return this.#imageInsertionAllowed;
+    return this.#imageCapabilityForPage(this.#state.pageIndex).kind !== 'blocked';
   }
 
   subscribe(listener: () => void): () => void {
@@ -295,6 +360,7 @@ export class EditorController {
     const generation = ++this.#generation;
     this.#imageInsertionRequest += 1;
     this.#imageInsertionAllowed = true;
+    this.#imageCapabilities = [];
     this.#releaseImages();
     this.#engine?.terminate();
     this.#engine = null;
@@ -354,6 +420,9 @@ export class EditorController {
       this.#engine = engine;
       this.#display = display;
       this.#imageInsertionAllowed = opened.imageInsertionAllowed;
+      this.#imageCapabilities = Array.isArray(opened.imageCapabilities)
+        ? opened.imageCapabilities
+        : [];
       this.#originalBytes = originalBytes;
       this.#displayBytes = Uint8Array.from(source);
       this.#validatedBytes = null;
@@ -372,7 +441,9 @@ export class EditorController {
         fonts: opened.fonts,
         status: 'Ready',
         error: null,
-        imageError: opened.imageInsertionAllowed ? null : IMAGE_INSERTION_POLICY_MESSAGE,
+        imageCapability: this.#imageCapabilityForPage(0),
+        imageDraft: null,
+        imageError: null,
       }, generation);
       void this.#inspectDocumentFonts(engine, generation);
     } catch (error) {
@@ -394,10 +465,16 @@ export class EditorController {
       this.#state.pageCount - 1,
       Math.trunc(pageIndex),
     ));
+    if (clamped !== this.#state.pageIndex) {
+      this.#imageInsertionRequest += 1;
+      this.#discardImageAccessibilityDraft();
+    }
     this.#setState({
       pageIndex: clamped,
       phase: 'analysing',
       status: 'Checking page text…',
+      imageCapability: this.#imageCapabilityForPage(clamped),
+      imageDraft: null,
       ...this.#clearedSelection(),
     });
     if (await this.#analyseCurrentPage()) {
@@ -547,8 +624,9 @@ export class EditorController {
 
   async insertImage(file: File, context: ImageInsertionContext): Promise<void> {
     const request = ++this.#imageInsertionRequest;
-    if (!this.#imageInsertionAllowed) {
-      this.#setState({ imageError: IMAGE_INSERTION_POLICY_MESSAGE });
+    const capability = this.#imageCapabilityForPage(context.pageIndex);
+    if (capability.kind === 'blocked') {
+      this.#setState({ imageError: capability.reason || IMAGE_INSERTION_POLICY_MESSAGE });
       return;
     }
     if (
@@ -658,10 +736,33 @@ export class EditorController {
       format,
       previewUrl,
     });
+    if (capability.kind === 'tagged') {
+      if (this.#state.imageDraft !== null) {
+        URL.revokeObjectURL(previewUrl);
+        this.#setState({ imageError: 'Finish or cancel the current image accessibility form first.' });
+        return;
+      }
+      const asset = Object.freeze({ placement, bytes: bytes.slice() });
+      this.#pendingImageDraft = asset;
+      const draft: EditorImageAccessibilityDraft = Object.freeze({
+        ...placement,
+        initialAccessibility: null,
+        editingImageId: null,
+      });
+      this.#setState({
+        ...this.#clearedSelection(),
+        imageDraft: draft,
+        imageError: null,
+        status: 'Choose how this image should be read',
+      }, context.generation);
+      return;
+    }
+
     this.#imageAssets.set(id, Object.freeze({ placement, bytes: bytes.slice() }));
     this.#imagePlacementVersion += 1;
     this.#setState({
       ...this.#clearedSelection(),
+      imageDraft: null,
       images: Object.freeze([...this.#state.images, placement]),
       selectedImageId: id,
       imageError: null,
@@ -669,6 +770,99 @@ export class EditorController {
       downloadAvailable: true,
       status: 'Image inserted',
     }, context.generation);
+  }
+
+  confirmImageAccessibility(accessibility: ImageAccessibility): boolean {
+    const draft = this.#state.imageDraft;
+    const capability = this.#imageCapabilityForPage(this.#state.pageIndex);
+    if (
+      draft === null
+      || draft.pageIndex !== this.#state.pageIndex
+      || capability.kind !== 'tagged'
+      || !validImageAccessibility(accessibility, capability)
+    ) return false;
+
+    const frozenAccessibility: ImageAccessibility = accessibility.kind === 'decorative'
+      ? Object.freeze({ kind: 'decorative' })
+      : Object.freeze({ ...accessibility });
+    if (draft.editingImageId !== null) {
+      const asset = this.#imageAssets.get(draft.editingImageId);
+      if (asset === undefined || asset.placement.pageIndex !== draft.pageIndex) return false;
+      const placement = Object.freeze({
+        ...asset.placement,
+        accessibility: frozenAccessibility,
+      });
+      this.#imageAssets.set(draft.editingImageId, Object.freeze({ ...asset, placement }));
+      this.#imagePlacementVersion += 1;
+      this.#setState({
+        imageDraft: null,
+        images: Object.freeze(this.#state.images.map((image) =>
+          image.id === draft.editingImageId ? placement : image)),
+        selectedImageId: draft.editingImageId,
+        imageError: null,
+        hasEdits: true,
+        downloadAvailable: true,
+        status: 'Image accessibility updated',
+      });
+      return true;
+    }
+
+    const pending = this.#pendingImageDraft;
+    if (pending === null || pending.placement.id !== draft.id) return false;
+    const placement: EditorImagePlacement = Object.freeze({
+      ...pending.placement,
+      accessibility: frozenAccessibility,
+    });
+    this.#imageAssets.set(placement.id, Object.freeze({ ...pending, placement }));
+    this.#pendingImageDraft = null;
+    this.#imagePlacementVersion += 1;
+    this.#setState({
+      imageDraft: null,
+      images: Object.freeze([...this.#state.images, placement]),
+      selectedImageId: placement.id,
+      imageError: null,
+      hasEdits: true,
+      downloadAvailable: true,
+      status: 'Image inserted',
+    });
+    return true;
+  }
+
+  cancelImageAccessibilityDraft(): void {
+    if (this.#state.imageDraft === null) return;
+    this.#imageInsertionRequest += 1;
+    this.#discardImageAccessibilityDraft();
+    this.#setState({
+      imageDraft: null,
+      imageError: null,
+      status: 'Ready',
+    });
+  }
+
+  editImageAccessibility(imageId: string): void {
+    const asset = this.#imageAssets.get(imageId);
+    const capability = this.#imageCapabilityForPage(this.#state.pageIndex);
+    if (
+      asset === undefined
+      || asset.placement.pageIndex !== this.#state.pageIndex
+      || capability.kind !== 'tagged'
+    ) return;
+    if (this.#state.imageDraft !== null) {
+      this.#imageInsertionRequest += 1;
+      this.#discardImageAccessibilityDraft();
+    }
+    const draft: EditorImageAccessibilityDraft = Object.freeze({
+      ...asset.placement,
+      initialAccessibility: asset.placement.accessibility ?? null,
+      editingImageId: imageId,
+    });
+    this.#setState({
+      ...this.#clearedSelection(),
+      imageDraft: draft,
+      selectedImageId: imageId,
+      imageError: null,
+      status: 'Editing image accessibility',
+    });
   }
 
   selectImage(imageId: string): void {
@@ -943,6 +1137,8 @@ export class EditorController {
     if (this.#originalBytes === null || this.#state.fileName === null) return;
     this.#imageInsertionRequest += 1;
     this.#releaseImages();
+    this.#imageCapabilities = [];
+    this.#imageInsertionAllowed = true;
     const original = this.#originalBytes.slice();
     const fileName = this.#state.fileName;
     const pageIndex = this.#state.pageIndex;
@@ -952,6 +1148,8 @@ export class EditorController {
       phase: 'recovering',
       images: [],
       selectedImageId: null,
+      imageCapability: null,
+      imageDraft: null,
       imageError: null,
       isDownloading: false,
       hasEdits: false,
@@ -1057,6 +1255,9 @@ export class EditorController {
       bounds: Object.freeze({ ...placement.bounds }),
       format: placement.format,
       bytes: bytes.slice(),
+      ...(placement.accessibility === undefined
+        ? {}
+        : { accessibility: placement.accessibility }),
     }));
     this.#setState({ isDownloading: true, imageError: null }, generation);
     try {
@@ -1077,12 +1278,7 @@ export class EditorController {
         && engine === this.#engine
         && placementVersion === this.#imagePlacementVersion
       ) {
-        const mapped = editorError(error);
-        this.#setState({
-          imageError: mapped.message === IMAGE_INSERTION_POLICY_MESSAGE
-            ? mapped.message
-            : 'The image export failed validation. Your edits are unchanged; try again.',
-        }, generation);
+        this.#setState({ imageError: imageExportFailureMessage(error) }, generation);
       }
       return null;
     } finally {
@@ -1116,6 +1312,7 @@ export class EditorController {
     this.#savedCheckpoint = null;
     this.#draftCheckpoint = null;
     this.#imageInsertionAllowed = true;
+    this.#imageCapabilities = [];
     this.#fontVault.dispose();
     engine?.terminate();
     if (display !== null) await display.destroy();
@@ -1540,6 +1737,9 @@ export class EditorController {
       this.#engine = engine;
       this.#display = display;
       this.#imageInsertionAllowed = opened.imageInsertionAllowed;
+      this.#imageCapabilities = Array.isArray(opened.imageCapabilities)
+        ? opened.imageCapabilities
+        : [];
       this.#displayBytes = input.bytes.slice();
       this.#validatedBytes = input.validatedBytes?.slice() ?? null;
       this.#setState({
@@ -1554,7 +1754,9 @@ export class EditorController {
         displayVersion: this.#state.displayVersion + 1,
         status: input.status,
         error: null,
-        imageError: opened.imageInsertionAllowed ? null : IMAGE_INSERTION_POLICY_MESSAGE,
+        imageCapability: this.#imageCapabilityForPage(pageIndex),
+        imageDraft: this.#state.imageDraft,
+        imageError: null,
         ...this.#clearedSelection(),
       }, input.generation);
       void this.#inspectDocumentFonts(engine, input.generation);
@@ -1605,6 +1807,20 @@ export class EditorController {
     };
   }
 
+  #imageCapabilityForPage(pageIndex: number): ImageCapability {
+    const capability = this.#imageCapabilities[pageIndex];
+    if (capability !== undefined) return capability;
+    return this.#imageInsertionAllowed
+      ? Object.freeze({ kind: 'plain' })
+      : Object.freeze({ kind: 'blocked', reason: IMAGE_INSERTION_POLICY_MESSAGE });
+  }
+
+  #discardImageAccessibilityDraft(): void {
+    const pending = this.#pendingImageDraft;
+    this.#pendingImageDraft = null;
+    if (pending !== null) URL.revokeObjectURL(pending.placement.previewUrl);
+  }
+
   #setImageBounds(imageId: string, bounds: CanonicalBounds): void {
     const asset = this.#imageAssets.get(imageId);
     if (asset === undefined || !validImageBounds(bounds)) return;
@@ -1628,6 +1844,7 @@ export class EditorController {
     }
     if (this.#imageAssets.size > 0) this.#imagePlacementVersion += 1;
     this.#imageAssets.clear();
+    this.#discardImageAccessibilityDraft();
   }
 
   #enqueueSave(operation: () => Promise<void>): Promise<void> {
@@ -1686,6 +1903,9 @@ export class EditorController {
         bounds: Object.freeze({ ...placement.bounds }),
         format: placement.format,
         bytes,
+        ...(placement.accessibility === undefined
+          ? {}
+          : { accessibility: placement.accessibility }),
       } satisfies SavedImage)));
     const imageVersion = this.#imagePlacementVersion;
     let persistedBytes = baseBytes.slice();
@@ -1707,7 +1927,10 @@ export class EditorController {
           || exported.bytes.byteLength === 0
         ) return null;
         persistedBytes = exported.bytes.slice();
-      } catch {
+      } catch (error) {
+        if (generation === this.#generation) {
+          this.#setState({ imageError: imageExportFailureMessage(error) }, generation);
+        }
         return null;
       }
     }
@@ -1754,6 +1977,7 @@ export class EditorController {
         || placement.bounds.y !== saved.bounds.y
         || placement.bounds.width !== saved.bounds.width
         || placement.bounds.height !== saved.bounds.height
+        || !sameImageAccessibility(placement.accessibility, saved.accessibility)
         || !equalBytes(bytes, saved.bytes);
     })) return true;
     const currentDraft = draftSignature(snapshot);

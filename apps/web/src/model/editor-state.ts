@@ -7,6 +7,8 @@ import {
   type EngineErrorCode,
   type FontDescriptor,
   type FontMatchKind,
+  type ImageAccessibility,
+  type ImageCapability,
   type TextSelection,
 } from '@pdf-editor/pdf-engine';
 import type {
@@ -48,7 +50,9 @@ export type EditorTool = 'select' | 'pan';
 export type FitMode = 'page' | 'width' | 'custom';
 
 export const IMAGE_INSERTION_POLICY_MESSAGE =
-  'Images cannot be added to tagged or PDF/UA PDFs, or when their accessibility structure cannot be inspected and preserved.';
+  'Images cannot be added because this PDF’s accessibility structure cannot be inspected and preserved safely.';
+export const IMAGE_ACCESSIBILITY_REQUIRED_MESSAGE =
+  'Classify each image as decorative or meaningful before exporting a tagged PDF.';
 
 export type EditorError = Readonly<{
   code: string;
@@ -95,6 +99,17 @@ export type EditorImagePlacement = Readonly<{
   bounds: CanonicalBounds;
   format: 'png' | 'jpeg';
   previewUrl: string;
+  accessibility?: ImageAccessibility;
+}>;
+
+export type EditorImageAccessibilityDraft = Readonly<{
+  id: string;
+  pageIndex: number;
+  bounds: CanonicalBounds;
+  format: 'png' | 'jpeg';
+  previewUrl: string;
+  initialAccessibility: ImageAccessibility | null;
+  editingImageId: string | null;
 }>;
 
 export type EditorSnapshot = Readonly<{
@@ -114,6 +129,8 @@ export type EditorSnapshot = Readonly<{
   selection: EditorSelection | null;
   images: readonly EditorImagePlacement[];
   selectedImageId: string | null;
+  imageCapability: ImageCapability | null;
+  imageDraft: EditorImageAccessibilityDraft | null;
   imageError: string | null;
   isDownloading: boolean;
   isSaving: boolean;
@@ -223,10 +240,13 @@ export function editorError(error: unknown): EditorError {
       && ENGINE_ERROR_CODES.includes(candidate.code as EngineErrorCode)
       ? candidate.code as EngineErrorCode
       : 'INTERNAL_FAILURE';
-  if (candidate.details?.reason === 'untaggedImageInTaggedDocument') {
+  if (
+    candidate.details?.reason === 'untaggedImageInTaggedDocument'
+    || candidate.details?.reason === 'missingImageAccessibility'
+  ) {
     return Object.freeze({
       code: 'UNSUPPORTED_DOCUMENT',
-      message: IMAGE_INSERTION_POLICY_MESSAGE,
+      message: IMAGE_ACCESSIBILITY_REQUIRED_MESSAGE,
       action: 'chooseAnother',
     });
   }

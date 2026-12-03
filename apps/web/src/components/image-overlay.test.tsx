@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { ImageCapability } from '@pdf-editor/pdf-engine';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { analysisFixture, readyController } from '../test/fakes';
@@ -24,7 +25,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function renderPage(zoom: number, placement = image) {
+async function renderPage(
+  zoom: number,
+  placement = image,
+  imageCapability: ImageCapability = { kind: 'plain' },
+) {
   vi.stubGlobal('ResizeObserver', class {
     observe(): void {}
     disconnect(): void {}
@@ -33,6 +38,7 @@ async function renderPage(zoom: number, placement = image) {
     analysis: analysisFixture(),
     zoom,
     fitMode: 'custom',
+    imageCapability,
     images: [placement],
     selectedImageId: placement.id,
   });
@@ -64,6 +70,27 @@ async function renderPage(zoom: number, placement = image) {
   });
   return { ...rendered, controller, overlay };
 }
+
+it('labels meaningful images with their description and reading anchor', async () => {
+  const meaningful: EditorImagePlacement = Object.freeze({
+    ...image,
+    accessibility: {
+      kind: 'meaningful' as const,
+      alt: 'A process flow diagram',
+      anchorId: 'paragraph-1',
+      side: 'after' as const,
+    },
+  });
+  await renderPage(1, meaningful, { kind: 'tagged', anchors: [{
+    id: 'paragraph-1',
+    role: 'P',
+    label: 'Summary paragraph',
+  }] });
+
+  expect(screen.getByRole('button', {
+    name: 'Select inserted image 1: A process flow diagram; placed after P: Summary paragraph',
+  })).toBeTruthy();
+});
 
 it.each([
   [1, '100px', '612px', '160px', '80px'],

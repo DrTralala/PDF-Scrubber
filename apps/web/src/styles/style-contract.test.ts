@@ -54,7 +54,7 @@ describe('PDF-Scrubber visual contract', () => {
 
     const modalShell = requiredRule(
       css,
-      /\.reset-dialog\s*,\s*\.missing-fonts-dialog\s*\{([^}]*)\}/s,
+      /\.reset-dialog\s*,\s*\.image-accessibility-dialog\s*,\s*\.missing-fonts-dialog\s*\{([^}]*)\}/s,
     );
     expect(modalShell).toMatch(
       /\bwidth\s*:\s*min\(\s*32rem\s*,\s*calc\(\s*100vw\s*-\s*2rem\s*\)\s*\)\s*;/,

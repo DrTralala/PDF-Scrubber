@@ -11,6 +11,7 @@ import { downloadPdf } from '../download';
 import { canPickSaveTarget, pickSaveTarget } from '../file-access';
 import type { EditorSnapshot } from '../model/editor-state';
 import type { EditorController, ImageInsertionContext } from '../session/editor-controller';
+import { ImageAccessibilityDialog } from './image-accessibility';
 import { ResetDialog } from './reset-dialog';
 
 export function EditorChrome({
@@ -26,11 +27,27 @@ export function EditorChrome({
   const [resetOpen, setResetOpen] = useState(false);
   const [copyMessage, setCopyMessage] = useState('');
   const resetButtonRef = useRef<HTMLButtonElement>(null);
+  const insertImageButtonRef = useRef<HTMLButtonElement>(null);
+  const editImageButtonRef = useRef<HTMLButtonElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const imagePickerContext = useRef<Pick<ImageInsertionContext, 'generation' | 'pageIndex'> | null>(null);
+  const previousImageDraft = useRef<EditorSnapshot['imageDraft']>(null);
+  const imageDraftReturnFocus = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     setPageValue(String(snapshot.pageIndex + 1));
   }, [snapshot.pageIndex]);
+  useEffect(() => {
+    const draft = snapshot.imageDraft;
+    if (draft !== null && previousImageDraft.current === null) {
+      imageDraftReturnFocus.current = draft.editingImageId === null
+        ? insertImageButtonRef.current
+        : editImageButtonRef.current;
+    } else if (draft === null && previousImageDraft.current !== null) {
+      imageDraftReturnFocus.current?.focus();
+      imageDraftReturnFocus.current = null;
+    }
+    previousImageDraft.current = draft;
+  }, [snapshot.imageDraft]);
 
   const goToEnteredPage = (): void => {
     const parsed = Number.parseInt(pageValue, 10);
@@ -183,12 +200,31 @@ export function EditorChrome({
           onChange={acceptImage}
         />
         <button
+          ref={insertImageButtonRef}
           type="button"
-          disabled={!controller.canInsertImages()}
+          aria-describedby={snapshot.imageCapability?.kind === 'blocked'
+            ? 'image-capability-reason'
+            : undefined}
+          disabled={
+            snapshot.imageCapability?.kind === 'blocked'
+            || !controller.canInsertImages()
+            || snapshot.phase !== 'ready'
+            || snapshot.imageDraft !== null
+          }
           onClick={openImagePicker}
         >
           Insert image
         </button>
+        {snapshot.selectedImageId !== null && snapshot.imageCapability?.kind === 'tagged' && (
+          <button
+            ref={editImageButtonRef}
+            type="button"
+            disabled={snapshot.phase !== 'ready' || snapshot.imageDraft !== null}
+            onClick={() => controller.editImageAccessibility(snapshot.selectedImageId!)}
+          >
+            Edit image accessibility
+          </button>
+        )}
         <button
           ref={resetButtonRef}
           type="button"
@@ -212,6 +248,11 @@ export function EditorChrome({
           Save
         </button>
       </div>
+      {snapshot.imageCapability?.kind === 'blocked' && (
+        <p id="image-capability-reason" className="image-capability-reason">
+          {snapshot.imageCapability.reason}
+        </p>
+      )}
       {copyMessage !== '' && <p className="save-copy-status" aria-live="polite">{copyMessage}</p>}
       {snapshot.imageError !== null && (
         <p className="image-error" role="alert">{snapshot.imageError}</p>
@@ -221,6 +262,12 @@ export function EditorChrome({
         disabled={snapshot.isSaving}
         onKeep={restoreResetFocus}
         onReset={confirmReset}
+      />
+      <ImageAccessibilityDialog
+        draft={snapshot.imageDraft}
+        capability={snapshot.imageCapability}
+        onCancel={() => controller.cancelImageAccessibilityDraft()}
+        onConfirm={(accessibility) => controller.confirmImageAccessibility(accessibility)}
       />
     </header>
   );

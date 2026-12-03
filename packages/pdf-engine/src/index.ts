@@ -37,6 +37,7 @@ export * from './mutation/replace-span';
 export * from './mutation/replace-selection';
 export { ObjectStore } from './pdf/object-store';
 export type { ContentStreamRecord } from './pdf/object-store';
+export * from './pdf/image-structure';
 export * from './pdf/policy';
 export * from './validation/pdfjs-validator';
 export * from './validation/candidate-structure';

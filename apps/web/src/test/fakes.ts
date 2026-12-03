@@ -431,6 +431,7 @@ export class FakeEngineClient {
       revision: 0,
       fonts: [fakeFontDescriptor()],
       imageInsertionAllowed: true,
+      imageCapabilities: [{ kind: 'plain' }],
     };
   }
 
@@ -674,6 +675,9 @@ export type TestEditorController = EditorController & Readonly<{
   selectImage: ReturnType<typeof vi.fn>;
   moveImage: ReturnType<typeof vi.fn>;
   setImageBounds: ReturnType<typeof vi.fn>;
+  confirmImageAccessibility: ReturnType<typeof vi.fn>;
+  cancelImageAccessibilityDraft: ReturnType<typeof vi.fn>;
+  editImageAccessibility: ReturnType<typeof vi.fn>;
   clearSelection: ReturnType<typeof vi.fn>;
 }>;
 
@@ -699,6 +703,8 @@ export function readyController(
     acceptSubstitution: false,
     preview: null,
     richEditor: null,
+    imageCapability: { kind: 'plain' },
+    imageDraft: null,
     images: [],
     selectedImageId: null,
     imageError: null,
@@ -739,6 +745,9 @@ export function readyController(
     selectImage: vi.fn(),
     moveImage: vi.fn(),
     setImageBounds: vi.fn(),
+    confirmImageAccessibility: vi.fn(() => true),
+    cancelImageAccessibilityDraft: vi.fn(),
+    editImageAccessibility: vi.fn(),
     clearSelection: vi.fn(),
     selectTextRange: vi.fn(),
     setReplacement: vi.fn(),

@@ -26,6 +26,8 @@ function emptySnapshot(): EditorSnapshot {
     acceptSubstitution: false,
     preview: null,
     richEditor: null,
+    imageCapability: null,
+    imageDraft: null,
     images: [],
     selectedImageId: null,
     imageError: null,

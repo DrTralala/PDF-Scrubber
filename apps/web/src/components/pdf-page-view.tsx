@@ -203,6 +203,7 @@ export function PdfPageView({
             analysis={snapshot.analysis}
             images={snapshot.images}
             selectedImageId={snapshot.selectedImageId}
+            imageCapability={snapshot.imageCapability}
             viewport={viewport}
             tool={snapshot.tool}
           />

@@ -62,7 +62,15 @@ import {
   sourceSpacingScale,
 } from './mutation/source-spacing';
 import { ObjectStore } from './pdf/object-store';
-import { detectDocumentPolicy, permitsUnstructuredImageInsertion } from './pdf/policy';
+import {
+  detectDocumentPolicy,
+  permitsUnstructuredImageInsertion,
+  type DocumentPolicyEvidence,
+} from './pdf/policy';
+import {
+  inspectImageCapabilities,
+  type ImageCapability,
+} from './pdf/image-structure';
 import {
   validateCandidateAgainstSource,
   type MutationExpectation,
@@ -91,6 +99,7 @@ export type OpenedDocument = Readonly<{
   revision: 0;
   fonts: readonly FontDescriptor[];
   imageInsertionAllowed: boolean;
+  imageCapabilities: readonly ImageCapability[];
 }>;
 
 export type SessionAnalysedPage = AnalysedPage & Readonly<{
@@ -314,13 +323,14 @@ export class PdfEngineSessions {
     const documentFingerprint = await fingerprint(owned);
     const store = await ObjectStore.open(owned, this.#limits);
     let imageInsertionAllowed = false;
+    let policy: DocumentPolicyEvidence | null = null;
     try {
-      imageInsertionAllowed = permitsUnstructuredImageInsertion(
-        await detectDocumentPolicy(store),
-      );
+      policy = await detectDocumentPolicy(store);
+      imageInsertionAllowed = permitsUnstructuredImageInsertion(policy);
     } catch {
       // Keep document opening and text editing independent from image policy inspection.
     }
+    const imageCapabilities = inspectImageCapabilities(store, policy);
     const documentId = `document-${this.#nextDocument}-${documentFingerprint.slice(0, 16)}`;
     this.#nextDocument += 1;
     this.#sessions.set(documentId, {
@@ -343,6 +353,7 @@ export class PdfEngineSessions {
       revision: 0,
       fonts: this.#fonts.list(),
       imageInsertionAllowed,
+      imageCapabilities,
     });
   }
 

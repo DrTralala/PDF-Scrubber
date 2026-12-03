@@ -7,6 +7,7 @@ import type {
   FontDescriptor,
   FontMatchKind,
   FontSourceKind,
+  ImageCapability,
   PageSpace,
   PositionedImage,
   SessionRichReplacementPayload,
@@ -90,6 +91,7 @@ export type OpenDocumentResult = Readonly<{
   revision: 0;
   fonts: readonly FontDescriptor[];
   imageInsertionAllowed: boolean;
+  imageCapabilities: readonly ImageCapability[];
 }>;
 
 export type InspectDocumentFontsResult = readonly DocumentEditingFont[];

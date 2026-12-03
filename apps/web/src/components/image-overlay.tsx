@@ -3,6 +3,7 @@ import { Fragment, useRef, type JSX, type KeyboardEvent, type PointerEvent } fro
 import {
   canonicalPageSize,
   type CanonicalBounds,
+  type ImageCapability,
 } from '@pdf-editor/pdf-engine';
 import type { AnalysePageResult } from '@pdf-editor/worker-protocol';
 
@@ -102,6 +103,7 @@ export function ImageOverlay({
   analysis,
   images,
   selectedImageId,
+  imageCapability = null,
   viewport,
   tool,
 }: Readonly<{
@@ -109,6 +111,7 @@ export function ImageOverlay({
   analysis: AnalysePageResult;
   images: readonly EditorImagePlacement[];
   selectedImageId: string | null;
+  imageCapability?: ImageCapability | null;
   viewport: Viewport;
   tool: EditorTool;
 }>): JSX.Element {
@@ -206,6 +209,16 @@ export function ImageOverlay({
     >
       {pageImages.map((image, index) => {
         const selected = selectedImageId === image.id;
+        const accessibility = image.accessibility;
+        const anchor = accessibility?.kind === 'meaningful'
+          && imageCapability?.kind === 'tagged'
+          ? imageCapability.anchors.find(({ id }) => id === accessibility.anchorId)
+          : undefined;
+        const imageLabel = accessibility?.kind === 'decorative'
+          ? `Select decorative image ${index + 1}`
+          : accessibility?.kind === 'meaningful'
+            ? `Select inserted image ${index + 1}: ${accessibility.alt}; placed ${accessibility.side} ${anchor === undefined ? 'the selected reading anchor' : `${anchor.role}: ${anchor.label}`}`
+            : `Select inserted image ${index + 1}`;
         return (
           <Fragment key={image.id}>
             <div
@@ -217,7 +230,7 @@ export function ImageOverlay({
               <button
                 type="button"
                 className="image-body"
-                aria-label={`Select inserted image ${index + 1}`}
+                aria-label={imageLabel}
                 aria-pressed={selected}
                 onClick={(event) => {
                   if (event.detail === 0) controller.selectImage(image.id);

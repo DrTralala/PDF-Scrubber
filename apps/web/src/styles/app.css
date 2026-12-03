@@ -838,6 +838,14 @@ button:disabled {
   font-size: 0.78rem;
 }
 
+.image-capability-reason {
+  max-width: 16rem;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.25;
+}
+
 .preview-status {
   margin: 1rem 0;
   color: var(--muted);
@@ -851,6 +859,7 @@ button:disabled {
 }
 
 .reset-dialog,
+.image-accessibility-dialog,
 .missing-fonts-dialog {
   position: fixed;
   z-index: 100;
@@ -916,6 +925,91 @@ button:disabled {
 
 .reset-dialog h2 {
   margin: 0;
+}
+
+.image-accessibility-dialog {
+  border-top-color: var(--page-signal);
+}
+
+.image-accessibility-dialog::backdrop {
+  background: rgb(3 10 15 / 0.7);
+}
+
+.image-accessibility-dialog h2 {
+  margin: 0;
+}
+
+.image-accessibility-dialog form {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.image-accessibility-dialog form > p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.image-purpose-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  border: 1px solid var(--line);
+  padding: 0.65rem 0.8rem 0.75rem;
+}
+
+.image-purpose-options legend {
+  padding-inline: 0.25rem;
+  font-weight: 600;
+}
+
+.image-purpose-options label {
+  display: inline-flex;
+  min-height: 2.25rem;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.image-purpose-options input {
+  width: 1.1rem;
+  height: 1.1rem;
+  accent-color: var(--page-signal);
+}
+
+.image-accessibility-field {
+  display: grid;
+  gap: 0.35rem;
+  font-weight: 600;
+}
+
+.image-accessibility-field input,
+.image-accessibility-field select {
+  width: 100%;
+  min-height: 2.4rem;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  padding: 0.45rem 0.55rem;
+  color: var(--ink);
+  background: var(--surface);
+  font: inherit;
+}
+
+.image-accessibility-field :disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.image-accessibility-help,
+.image-accessibility-error {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.image-accessibility-help {
+  color: var(--muted);
+}
+
+.image-accessibility-error {
+  color: var(--signal);
 }
 
 .dialog-actions {

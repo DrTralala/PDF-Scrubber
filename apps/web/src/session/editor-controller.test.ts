@@ -7,6 +7,7 @@ import {
 import { PNG } from 'pngjs';
 import type {
   AnalysePageResult,
+  OpenDocumentResult,
   ReplacementPreviewResult,
 } from '@pdf-editor/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -553,7 +554,7 @@ describe('EditorController', () => {
     });
   });
 
-  it('blocks untagged image insertion in tagged documents with an actionable message', async () => {
+  it('keeps blocked image structure out of the open error state and exposes its reason', async () => {
     const h = createControllerHarness({
       analyses: [analysisFixture()],
       openResults: [{
@@ -562,18 +563,417 @@ describe('EditorController', () => {
         revision: 0,
         fonts: [],
         imageInsertionAllowed: false,
+        imageCapabilities: [{ kind: 'blocked', reason: 'Tagged structure could not be safely inspected.' }],
       }],
     });
-    const decode = vi.fn();
-    vi.stubGlobal('createImageBitmap', decode);
+
+    await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
+
+    expect(h.controller.getSnapshot()).toMatchObject({
+      imageError: null,
+      imageCapability: { kind: 'blocked', reason: 'Tagged structure could not be safely inspected.' },
+      images: [],
+    });
+    expect(h.controller.canInsertImages()).toBe(false);
+  });
+
+  it.each([true, false])(
+    'uses the legacy imageInsertionAllowed result when capabilities are absent (%s)',
+    async (legacyAllowed) => {
+      const h = createControllerHarness({
+        analyses: [analysisFixture()],
+        openResults: [{
+          documentId: 'legacy-document',
+          fingerprint: 'legacy',
+          revision: 0,
+          fonts: [],
+          imageInsertionAllowed: legacyAllowed,
+        } as unknown as OpenDocumentResult],
+      });
+      vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+        width: 160,
+        height: 80,
+        close: vi.fn(),
+      }));
+
+      await h.controller.open(pdfFile('legacy.pdf', Uint8Array.of(1)));
+
+      expect(h.controller.getSnapshot().imageCapability?.kind)
+        .toBe(legacyAllowed ? 'plain' : 'blocked');
+      expect(h.controller.getSnapshot().imageError).toBeNull();
+      expect(h.controller.canInsertImages()).toBe(legacyAllowed);
+      if (legacyAllowed) {
+        await insertImage(h.controller, imageFile());
+        expect(h.controller.getSnapshot()).toMatchObject({
+          imageDraft: null,
+          images: [{ id: 'image-1' }],
+          hasEdits: true,
+        });
+        expect(h.controller.getSnapshot().images[0]).not.toHaveProperty('accessibility');
+      }
+    },
+  );
+
+  it('keeps a tagged placement uncommitted until accessibility is confirmed', async () => {
+    const accessibility = {
+      kind: 'meaningful' as const,
+      alt: 'A diagram of the process',
+      anchorId: 'paragraph-one',
+      side: 'before' as const,
+    };
+    const h = createControllerHarness({
+      analyses: [analysisFixture()],
+      imageExportResults: [{ revision: 0, bytes: Uint8Array.of(9, 8, 7) }],
+      openResults: [{
+        documentId: 'fake-document',
+        fingerprint: 'fake',
+        revision: 0,
+        fonts: [],
+        imageInsertionAllowed: false,
+        imageCapabilities: [{ kind: 'tagged', anchors: [{
+          id: 'paragraph-one',
+          role: 'P',
+          label: 'First paragraph: Overview',
+        }] }],
+      }],
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+      width: 160,
+      height: 80,
+      close: vi.fn(),
+    }));
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:tagged-image');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+    await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
+    expect(h.controller.canInsertImages()).toBe(true);
+    await insertImage(h.controller, imageFile());
+
+    expect(h.controller.getSnapshot()).toMatchObject({
+      imageDraft: {
+        id: 'image-1',
+        pageIndex: 0,
+        previewUrl: 'blob:tagged-image',
+        initialAccessibility: null,
+        editingImageId: null,
+      },
+      images: [],
+      hasEdits: false,
+      hasUnsavedChanges: false,
+      imageError: null,
+    });
+    expect(revoke).not.toHaveBeenCalled();
+
+    expect(h.controller.confirmImageAccessibility(accessibility)).toBe(true);
+    expect(h.controller.getSnapshot()).toMatchObject({
+      imageDraft: null,
+      images: [{ id: 'image-1', accessibility }],
+      hasEdits: true,
+      hasUnsavedChanges: true,
+    });
+    h.controller.moveImage('image-1', { x: 100, y: 200, width: 160, height: 80 });
+    h.controller.setImageBounds('image-1', { x: 110, y: 210, width: 160, height: 80 });
+    expect(h.controller.getSnapshot().images[0]?.accessibility).toEqual(accessibility);
+    await downloadCurrent(h.controller);
+    expect(h.engines[0]!.positionedImageInputs[0]![0]).toMatchObject({ accessibility });
+  });
+
+  it('rejects blank or stale meaningful classifications and leaves the draft available to correct', async () => {
+    const h = createControllerHarness({
+      analyses: [analysisFixture()],
+      openResults: [{
+        documentId: 'fake-document',
+        fingerprint: 'fake',
+        revision: 0,
+        fonts: [],
+        imageInsertionAllowed: false,
+        imageCapabilities: [{ kind: 'tagged', anchors: [{
+          id: 'paragraph-one',
+          role: 'P',
+          label: 'First paragraph',
+        }] }],
+      }],
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+      width: 160,
+      height: 80,
+      close: vi.fn(),
+    }));
 
     await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
     await insertImage(h.controller, imageFile());
 
+    expect(h.controller.confirmImageAccessibility({
+      kind: 'meaningful', alt: '  ', anchorId: 'paragraph-one', side: 'after',
+    })).toBe(false);
+    expect(h.controller.confirmImageAccessibility({
+      kind: 'meaningful', alt: 'A figure', anchorId: 'stale-anchor', side: 'after',
+    })).toBe(false);
+    expect(h.controller.getSnapshot()).toMatchObject({
+      imageDraft: { id: 'image-1' },
+      images: [],
+      hasUnsavedChanges: false,
+    });
+  });
+
+  it('cancels tagged image drafts without a placement, dirty state or retained preview URL', async () => {
+    const h = createControllerHarness({
+      analyses: [analysisFixture()],
+      openResults: [{
+        documentId: 'fake-document',
+        fingerprint: 'fake',
+        revision: 0,
+        fonts: [],
+        imageInsertionAllowed: false,
+        imageCapabilities: [{ kind: 'tagged', anchors: [] }],
+      }],
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+      width: 160,
+      height: 80,
+      close: vi.fn(),
+    }));
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:cancelled-image');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+    await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
+    await insertImage(h.controller, imageFile());
+    h.controller.cancelImageAccessibilityDraft();
+
+    expect(h.controller.getSnapshot()).toMatchObject({
+      imageDraft: null,
+      images: [],
+      hasEdits: false,
+      hasUnsavedChanges: false,
+      downloadAvailable: false,
+    });
+    expect(revoke).toHaveBeenCalledWith('blob:cancelled-image');
+  });
+
+  it('cancels tagged drafts when changing pages and uses that page capability', async () => {
+    const h = createControllerHarness({
+      analyses: [analysisFixture(), analysisFixture('Page two')],
+      pageCount: 2,
+      openResults: [{
+        documentId: 'fake-document',
+        fingerprint: 'fake',
+        revision: 0,
+        fonts: [],
+        imageInsertionAllowed: false,
+        imageCapabilities: [
+          { kind: 'tagged', anchors: [] },
+          { kind: 'blocked', reason: 'The second page structure is unsafe.' },
+        ],
+      }],
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+      width: 160,
+      height: 80,
+      close: vi.fn(),
+    }));
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:page-draft');
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+    await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
+    await insertImage(h.controller, imageFile());
+    await h.controller.setPage(1);
+
+    expect(h.controller.getSnapshot()).toMatchObject({
+      pageIndex: 1,
+      imageCapability: { kind: 'blocked', reason: 'The second page structure is unsafe.' },
+      imageDraft: null,
+      imageError: null,
+      images: [],
+    });
+    expect(revoke).toHaveBeenCalledWith('blob:page-draft');
+    expect(h.controller.canInsertImages()).toBe(false);
+  });
+
+  it.each(['reset', 'close'] as const)(
+    'releases an unconfirmed image preview on %s',
+    async (lifecycle) => {
+      const h = createControllerHarness({
+        analyses: [analysisFixture(), analysisFixture()],
+        openResults: [
+          {
+            documentId: 'first-document',
+            fingerprint: 'first',
+            revision: 0,
+            fonts: [],
+            imageInsertionAllowed: false,
+            imageCapabilities: [{ kind: 'tagged', anchors: [] }],
+          },
+          {
+            documentId: 'restored-document',
+            fingerprint: 'first',
+            revision: 0,
+            fonts: [],
+            imageInsertionAllowed: false,
+            imageCapabilities: [{ kind: 'tagged', anchors: [] }],
+          },
+        ],
+      });
+      vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+        width: 160,
+        height: 80,
+        close: vi.fn(),
+      }));
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue(`blob:${lifecycle}-draft`);
+      const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+      await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
+      await insertImage(h.controller, imageFile());
+      if (lifecycle === 'reset') await h.controller.reset();
+      else await h.controller.close();
+
+      expect(h.controller.getSnapshot().imageDraft).toBeNull();
+      expect(revoke).toHaveBeenCalledWith(`blob:${lifecycle}-draft`);
+    },
+  );
+
+  it('restores image capabilities for a newly opened document instead of retaining the prior file state', async () => {
+    const h = createControllerHarness({
+      analyses: [analysisFixture(), analysisFixture('Second document')],
+      openResults: [
+        {
+          documentId: 'tagged-document',
+          fingerprint: 'tagged',
+          revision: 0,
+          fonts: [],
+          imageInsertionAllowed: false,
+          imageCapabilities: [{ kind: 'tagged', anchors: [] }],
+        },
+        {
+          documentId: 'plain-document',
+          fingerprint: 'plain',
+          revision: 0,
+          fonts: [],
+          imageInsertionAllowed: true,
+          imageCapabilities: [{ kind: 'plain' }],
+        },
+      ],
+    });
+
+    await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
+    expect(h.controller.getSnapshot().imageCapability).toEqual({ kind: 'tagged', anchors: [] });
+    await h.controller.open(pdfFile('plain.pdf', Uint8Array.of(2)));
+
+    expect(h.controller.getSnapshot()).toMatchObject({
+      fileName: 'plain.pdf',
+      imageCapability: { kind: 'plain' },
+      imageDraft: null,
+      imageError: null,
+    });
+  });
+
+  it('explains how to retry when a meaningful image reading anchor is stale', async () => {
+    const h = createControllerHarness({
+      analyses: [analysisFixture()],
+      imageExportResults: [Object.assign(
+        new Error('Meaningful image reading position does not match its target page'),
+        { code: 'MALFORMED_INPUT' },
+      )],
+      openResults: [{
+        documentId: 'fake-document',
+        fingerprint: 'fake',
+        revision: 0,
+        fonts: [],
+        imageInsertionAllowed: false,
+        imageCapabilities: [{ kind: 'tagged', anchors: [{
+          id: 'paragraph-one',
+          role: 'P',
+          label: 'First paragraph',
+        }] }],
+      }],
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+      width: 160,
+      height: 80,
+      close: vi.fn(),
+    }));
+
+    await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)));
+    await insertImage(h.controller, imageFile());
+    h.controller.confirmImageAccessibility({
+      kind: 'meaningful',
+      alt: 'A diagram',
+      anchorId: 'paragraph-one',
+      side: 'after',
+    });
+    await downloadCurrent(h.controller);
+
     expect(h.controller.getSnapshot().imageError)
-      .toContain('tagged or PDF/UA');
-    expect(decode).not.toHaveBeenCalled();
-    expect(h.controller.getSnapshot().images).toEqual([]);
+      .toContain('reading anchor is no longer available');
+    expect(h.controller.getSnapshot().images[0]?.accessibility).toMatchObject({
+      kind: 'meaningful',
+      anchorId: 'paragraph-one',
+    });
+  });
+
+  it('edits a placed image classification and keeps cancel separate from committed data', async () => {
+    const original = {
+      kind: 'meaningful' as const,
+      alt: 'Original description',
+      anchorId: 'paragraph-one',
+      side: 'after' as const,
+    };
+    const updated = {
+      kind: 'meaningful' as const,
+      alt: 'Updated description',
+      anchorId: 'paragraph-two',
+      side: 'before' as const,
+    };
+    const h = createControllerHarness({
+      analyses: [analysisFixture()],
+      imageExportResults: [{ revision: 0, bytes: Uint8Array.of(9, 8, 7) }],
+      openResults: [{
+        documentId: 'fake-document',
+        fingerprint: 'fake',
+        revision: 0,
+        fonts: [],
+        imageInsertionAllowed: false,
+        imageCapabilities: [{ kind: 'tagged', anchors: [
+          { id: 'paragraph-one', role: 'P', label: 'First paragraph' },
+          { id: 'paragraph-two', role: 'P', label: 'Second paragraph' },
+        ] }],
+      }],
+    });
+    vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({
+      width: 160,
+      height: 80,
+      close: vi.fn(),
+    }));
+
+    const handle = memoryFileHandle('tagged.pdf');
+    await h.controller.open(pdfFile('tagged.pdf', Uint8Array.of(1)), handle.handle);
+    await insertImage(h.controller, imageFile());
+    h.controller.confirmImageAccessibility(original);
+    const imageId = h.controller.getSnapshot().images[0]!.id;
+    await h.controller.save();
+    expect(h.controller.getSnapshot().hasUnsavedChanges).toBe(false);
+
+    h.controller.editImageAccessibility(imageId);
+
+    expect(h.controller.getSnapshot().imageDraft).toMatchObject({
+      id: imageId,
+      editingImageId: imageId,
+      initialAccessibility: original,
+    });
+    h.controller.cancelImageAccessibilityDraft();
+    expect(h.controller.getSnapshot()).toMatchObject({
+      imageDraft: null,
+      images: [{ id: imageId, accessibility: original }],
+      hasUnsavedChanges: false,
+    });
+
+    h.controller.editImageAccessibility(imageId);
+    expect(h.controller.confirmImageAccessibility(updated)).toBe(true);
+    expect(h.controller.getSnapshot()).toMatchObject({
+      imageDraft: null,
+      images: [{ id: imageId, accessibility: updated }],
+      selectedImageId: imageId,
+      hasUnsavedChanges: true,
+    });
   });
 
   it('recognises JPEG image bytes for the local preview and export payload', async () => {
