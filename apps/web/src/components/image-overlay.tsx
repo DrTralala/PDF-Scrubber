@@ -48,16 +48,22 @@ function resizeBounds(
   bounds: CanonicalBounds,
   corner: Corner,
   point: Point,
+  preserveAspect: boolean,
 ): CanonicalBounds {
   const fixedX = corner.endsWith('right') ? bounds.x : bounds.x + bounds.width;
   const fixedY = corner.startsWith('top') ? bounds.y : bounds.y + bounds.height;
-  const aspect = bounds.width / bounds.height;
   const widthFromX = Math.abs(point.x - fixedX);
-  const widthFromY = Math.abs(point.y - fixedY) * aspect;
-  const width = Math.max(1, Math.abs(widthFromX - bounds.width) >= Math.abs(widthFromY - bounds.width)
-    ? widthFromX
-    : widthFromY);
-  const height = width / aspect;
+  const heightFromY = Math.abs(point.y - fixedY);
+  let width = Math.max(1, widthFromX);
+  let height = Math.max(1, heightFromY);
+  if (preserveAspect) {
+    const aspect = bounds.width / bounds.height;
+    const widthFromY = heightFromY * aspect;
+    width = Math.max(1, Math.abs(widthFromX - bounds.width) >= Math.abs(widthFromY - bounds.width)
+      ? widthFromX
+      : widthFromY);
+    height = width / aspect;
+  }
   return Object.freeze({
     x: corner.endsWith('right') ? fixedX : fixedX - width,
     y: corner.startsWith('top') ? fixedY : fixedY - height,
@@ -157,7 +163,7 @@ export function ImageOverlay({
     controller.setImageBounds(active.imageId, resizeBounds(active.bounds, active.corner, {
       x: activeCorner.x + point.x - active.start.x,
       y: activeCorner.y + point.y - active.start.y,
-    }));
+    }, event.ctrlKey));
   };
 
   const stopGesture = (event: PointerEvent<HTMLDivElement>): void => {
@@ -196,7 +202,7 @@ export function ImageOverlay({
     controller.setImageBounds(image.id, resizeBounds(image.bounds, corner, {
       x: activeCorner.x + delta.x * step,
       y: activeCorner.y + delta.y * step,
-    }));
+    }, true));
   };
 
   return (

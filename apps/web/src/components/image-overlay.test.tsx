@@ -184,11 +184,11 @@ it('moves an image body in page coordinates without scaling it', async () => {
 });
 
 it.each([
-  ['top-left', 120, 642, 90, 627, { x: 70, y: 100, width: 190, height: 95 }],
-  ['top-right', 280, 642, 310, 627, { x: 100, y: 100, width: 190, height: 95 }],
-  ['bottom-left', 120, 722, 90, 737, { x: 70, y: 85, width: 190, height: 95 }],
-  ['bottom-right', 280, 722, 310, 737, { x: 100, y: 85, width: 190, height: 95 }],
-] as const)('resizes proportionally from the %s corner', async (
+  ['top-left', 120, 642, 90, 637, { x: 70, y: 100, width: 190, height: 85 }],
+  ['top-right', 280, 642, 310, 637, { x: 100, y: 100, width: 190, height: 85 }],
+  ['bottom-left', 120, 722, 90, 727, { x: 70, y: 95, width: 190, height: 85 }],
+  ['bottom-right', 280, 722, 310, 727, { x: 100, y: 95, width: 190, height: 85 }],
+] as const)('resizes independently from the %s corner without Ctrl', async (
   corner,
   clientX,
   clientY,
@@ -218,6 +218,130 @@ it.each([
   });
 
   expect(controller.setImageBounds).toHaveBeenLastCalledWith(image.id, expectedBounds);
+});
+
+it.each([
+  ['top-left', 120, 642, 90, 637, { x: 70, y: 100, width: 190, height: 95 }],
+  ['top-right', 280, 642, 310, 637, { x: 100, y: 100, width: 190, height: 95 }],
+  ['bottom-left', 120, 722, 90, 727, { x: 70, y: 85, width: 190, height: 95 }],
+  ['bottom-right', 280, 722, 310, 727, { x: 100, y: 85, width: 190, height: 95 }],
+] as const)('preserves the drag-start ratio from the %s corner with Ctrl', async (
+  corner,
+  clientX,
+  clientY,
+  nextX,
+  nextY,
+  expectedBounds,
+) => {
+  const { controller, overlay } = await renderPage(1);
+  const handle = screen.getByRole('button', { name: `Resize image at ${corner}` });
+
+  fireEvent.pointerDown(handle, {
+    button: 0,
+    pointerId: 26,
+    clientX,
+    clientY,
+  });
+  fireEvent.pointerMove(overlay, {
+    pointerId: 26,
+    clientX: nextX,
+    clientY: nextY,
+    ctrlKey: true,
+  });
+  fireEvent.pointerUp(overlay, {
+    button: 0,
+    pointerId: 26,
+    clientX: nextX,
+    clientY: nextY,
+  });
+
+  expect(controller.setImageBounds).toHaveBeenLastCalledWith(image.id, expectedBounds);
+});
+
+it('samples Ctrl on every move and uses the bounds from the start of that drag', async () => {
+  const previouslyResized = Object.freeze({
+    ...image,
+    bounds: Object.freeze({ x: 100, y: 100, width: 160, height: 120 }),
+  });
+  const { controller, overlay } = await renderPage(1, previouslyResized);
+  const handle = screen.getByRole('button', { name: 'Resize image at top-left' });
+
+  fireEvent.pointerDown(handle, {
+    button: 0,
+    pointerId: 27,
+    clientX: 120,
+    clientY: 602,
+  });
+  fireEvent.pointerMove(overlay, {
+    pointerId: 27,
+    clientX: 100,
+    clientY: 597,
+  });
+  fireEvent.pointerMove(overlay, {
+    pointerId: 27,
+    clientX: 90,
+    clientY: 592,
+    ctrlKey: true,
+  });
+  fireEvent.pointerMove(overlay, {
+    pointerId: 27,
+    clientX: 90,
+    clientY: 592,
+  });
+  fireEvent.pointerUp(overlay, {
+    button: 0,
+    pointerId: 27,
+    clientX: 90,
+    clientY: 592,
+  });
+
+  expect(controller.setImageBounds).toHaveBeenNthCalledWith(1, image.id, {
+    x: 80,
+    y: 100,
+    width: 180,
+    height: 125,
+  });
+  expect(controller.setImageBounds).toHaveBeenNthCalledWith(2, image.id, {
+    x: 70,
+    y: 100,
+    width: 190,
+    height: 142.5,
+  });
+  expect(controller.setImageBounds).toHaveBeenNthCalledWith(3, image.id, {
+    x: 70,
+    y: 100,
+    width: 190,
+    height: 130,
+  });
+});
+
+it('renders independent drag width and height in the image preview', async () => {
+  const { container, controller, overlay, rerender } = await renderPage(1);
+  const handle = screen.getByRole('button', { name: 'Resize image at top-left' });
+
+  fireEvent.pointerDown(handle, {
+    button: 0,
+    pointerId: 28,
+    clientX: 120,
+    clientY: 642,
+  });
+  fireEvent.pointerMove(overlay, {
+    pointerId: 28,
+    clientX: 90,
+    clientY: 637,
+  });
+  const resizedBounds = vi.mocked(controller.setImageBounds).mock.lastCall?.[1];
+  expect(resizedBounds).toEqual({ x: 70, y: 100, width: 190, height: 85 });
+
+  const snapshot = Object.freeze({
+    ...(controller.getSnapshot() as EditorSnapshot),
+    images: Object.freeze([Object.freeze({ ...image, bounds: resizedBounds! })]),
+  });
+  rerender(<PdfPageView controller={controller} snapshot={snapshot} />);
+
+  const placement = container.querySelector<HTMLElement>('.image-placement')!;
+  expect(placement.style.width).toBe('190px');
+  expect(placement.style.height).toBe('85px');
 });
 
 it('clears image handles on a blank click and allows the image to be selected again', async () => {

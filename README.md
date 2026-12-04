@@ -39,7 +39,7 @@ Closing the window or tab warns you about unsaved edits, including replacement t
 ## Capabilities and limits
 
 - **Replace existing text:** compatible text is grouped into editable fields and lines. Mixed style runs and recognised text decorations are preserved where supported.
-- **Insert images:** add PNG or JPEG images, then move and resize them on the page. They start at intrinsic pixel dimensions and are not automatically shrunk to fit.
+- **Insert images:** add PNG or JPEG images, then move and resize them on the page. Drag a corner to resize width and height independently; hold **Ctrl** during a drag to preserve the proportions from the start of that drag. Images start at intrinsic pixel dimensions and are not automatically shrunk to fit.
 - **Images in tagged PDFs:** On supported tagged pages, add a meaningful image with alternative text and choose its position in the reading order, or mark it as decorative to leave the reading order unchanged.
 - **Check before applying:** the editor previews replacements, checks fit and validates edits before saving.
 - **Keep processing local:** PDF and uploaded-font bytes are processed in the browser, not sent to the local static server.

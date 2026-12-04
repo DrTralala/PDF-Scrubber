@@ -15,5 +15,6 @@ export default defineConfig({
     cwd: resolve(import.meta.dirname, '../..'),
     url: 'http://[::1]:5173',
     reuseExistingServer: false,
+    env: { VITE_WINDOWS_PORTABLE: 'true' },
   },
 });

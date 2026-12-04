@@ -150,16 +150,21 @@ export function MissingFontsDialog({
             const row = rows[font.name] ?? EMPTY_ROW;
             const match = installed?.find((face) => normaliseLocalPostscriptName(face.postscriptName) === normaliseLocalPostscriptName(font.name));
             return (
-              <li className="missing-font-row" key={font.name}>
+              <li
+                className={`missing-font-row${installed && !match ? ' missing-font-row-unmatched' : ''}`}
+                key={font.name}
+              >
                 <strong>{font.name}</strong>
-                 <div className="missing-font-actions">
+                {installed && !match && (
+                  <span className="missing-font-status">No matching Windows font found.</span>
+                )}
+                <div className="missing-font-actions">
                   {match && registerLocalFont && (
                     <button type="button" disabled={row.busy} onClick={() => void importFont(font.name,
                       `${match.postscriptName}.font`, () => provider.readFont(match), registerLocalFont)}>
                       Use installed {match.fullName}
                     </button>
                   )}
-                  {installed && !match && <span>No matching Windows font found.</span>}
                   <button
                     type="button"
                     aria-label={`Import ${font.name}`}

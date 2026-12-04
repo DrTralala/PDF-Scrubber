@@ -71,3 +71,107 @@ test('Text Colour stays unobscured at desktop and narrow widths', async ({ page 
     await expect(page.getByLabel('Text Colour')).toBeVisible();
   }
 });
+
+test('unmatched local-font status has its own line and actions stay inside the dialog', async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'queryLocalFonts', {
+      configurable: true,
+      value: async () => [{
+        postscriptName: 'UnrelatedLocalFont-Regular',
+        fullName: 'Unrelated Local Font',
+        family: 'Unrelated Local Font',
+        style: 'Regular',
+        blob: async () => new Blob(),
+      }],
+    });
+  });
+
+  const localPdf = process.env.PDF_SCRUBBER_MISSING_FONT_PDF;
+  const documents = [
+    { path: fixture('30-wkhtmltopdf-rich-line.pdf'), minimumStatuses: 2 },
+    ...(localPdf === undefined ? [] : [{ path: localPdf, minimumStatuses: 1 }]),
+  ];
+
+  for (const document of documents) {
+    for (const viewport of [
+      { width: 1440, height: 900 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await page.goto('/');
+      await page.getByLabel('Open PDF').setInputFiles(document.path);
+      await expect(page.getByTestId('pdf-canvas')).toBeVisible();
+      await page.getByRole('button', { name: 'Fonts needed for editing' }).click();
+
+      const dialog = page.getByRole('dialog', { name: 'Fonts needed for editing' });
+      const enableLocalFonts = dialog.getByRole('button', { name: 'Enable local fonts' });
+      await expect(enableLocalFonts).toBeVisible();
+      await enableLocalFonts.click();
+
+      const statuses = dialog.getByText('No matching Windows font found.', { exact: true });
+      await expect(statuses.first()).toHaveText('No matching Windows font found.');
+      expect(await statuses.count()).toBeGreaterThanOrEqual(document.minimumStatuses);
+
+      const geometry = await dialog.evaluate((dialogElement) => {
+        const dialogBox = dialogElement.getBoundingClientRect();
+        const dialogStyle = getComputedStyle(dialogElement);
+        const dialogInnerLeft = dialogBox.left
+          + Number.parseFloat(dialogStyle.borderLeftWidth)
+          + Number.parseFloat(dialogStyle.paddingLeft);
+        const dialogInnerRight = dialogBox.right
+          - Number.parseFloat(dialogStyle.borderRightWidth)
+          - Number.parseFloat(dialogStyle.paddingRight);
+        const rows = [...dialogElement.querySelectorAll('.missing-font-row')].map((row) => {
+          const title = row.querySelector('strong');
+          const status = row.querySelector('.missing-font-status')
+            ?? row.querySelector('.missing-font-actions > span');
+          const actions = row.querySelector('.missing-font-actions');
+          if (title === null || status === null || actions === null) {
+            throw new Error('Missing-font row is missing its title, status, or actions');
+          }
+          const titleBox = title.getBoundingClientRect();
+          const statusBox = status.getBoundingClientRect();
+          const actionsBox = actions.getBoundingClientRect();
+          const controls = [...actions.querySelectorAll('button, a')].map((control) => {
+            const box = control.getBoundingClientRect();
+            return { left: box.left, right: box.right };
+          });
+          return {
+            titleBottom: titleBox.bottom,
+            statusTop: statusBox.top,
+            statusBottom: statusBox.bottom,
+            actionsTop: actionsBox.top,
+            actionsRight: actionsBox.right,
+            actionsClientWidth: actions.clientWidth,
+            actionsScrollWidth: actions.scrollWidth,
+            actionsFlexWrap: getComputedStyle(actions).flexWrap,
+            controls,
+          };
+        });
+        return {
+          dialogClientWidth: dialogElement.clientWidth,
+          dialogScrollWidth: dialogElement.scrollWidth,
+          dialogInnerLeft,
+          dialogInnerRight,
+          rows,
+        };
+      });
+
+      expect(geometry.dialogScrollWidth).toBeLessThanOrEqual(geometry.dialogClientWidth);
+      expect(geometry.rows.length).toBeGreaterThan(0);
+      for (const row of geometry.rows) {
+        expect(row.statusTop).toBeGreaterThanOrEqual(row.titleBottom - 1);
+        expect(row.actionsTop).toBeGreaterThanOrEqual(row.statusBottom - 1);
+        expect(row.actionsFlexWrap).toBe('wrap');
+        expect(row.actionsScrollWidth).toBeLessThanOrEqual(row.actionsClientWidth + 1);
+        expect(row.actionsRight).toBeLessThanOrEqual(geometry.dialogInnerRight + 1);
+        expect(row.controls).toHaveLength(2);
+        for (const control of row.controls) {
+          expect(control.left).toBeGreaterThanOrEqual(geometry.dialogInnerLeft - 1);
+          expect(control.right).toBeLessThanOrEqual(geometry.dialogInnerRight + 1);
+        }
+      }
+    }
+  }
+});

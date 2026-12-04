@@ -896,6 +896,17 @@ button:disabled {
   padding-top: 0.65rem;
 }
 
+.missing-font-row-unmatched {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.missing-font-status {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
 .missing-font-row > p {
   grid-column: 1 / -1;
   margin: 0;
@@ -909,7 +920,9 @@ button:disabled {
 
 .missing-font-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.45rem;
+  min-width: 0;
 }
 
 .button-link {
