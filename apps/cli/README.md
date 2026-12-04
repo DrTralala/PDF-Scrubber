@@ -14,7 +14,7 @@ npx pdf-scrubber@latest
 For a reproducible stable release:
 
 ```bash
-npx pdf-scrubber@1.4.0
+npx pdf-scrubber@1.4.1
 ```
 
 For an optional global installation:
@@ -33,7 +33,9 @@ are not uploaded to a server. The GitHub source is public; see the repository
 README for source development and project checks.
 
 Use **Auto** to fit a longer text replacement, then choose **Apply**. You can
-also insert a local PNG or JPEG, move it and resize it on the page. Choose
+also insert a local PNG or JPEG and move it on the page. Drag a corner to resize
+width and height independently; hold **Ctrl** during a drag to preserve the
+proportions from the start of that drag. Choose
 **Save** to overwrite the open PDF where the browser permits it, or **Save as...**
 to save another file. In download-only browsers the original is not changed.
 

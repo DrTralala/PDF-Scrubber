@@ -22,7 +22,7 @@ const output = execFileSync(
 const report: unknown = JSON.parse(output);
 const entry = packageReportEntry(report);
 
-if (entry.name !== 'pdf-scrubber' || entry.version !== '1.4.0') {
+if (entry.name !== 'pdf-scrubber' || entry.version !== '1.4.1') {
   throw new Error(`Unexpected CLI package identity: ${entry.name}@${entry.version}`);
 }
 
